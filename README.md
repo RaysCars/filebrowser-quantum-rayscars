@@ -46,6 +46,7 @@ To undo the patch before building, run git apply -R show-path-in-search-results.
 
 ## How to use, for an agentic AI
 
+```text
 Goal: build a patched FileBrowser Quantum image from upstream source. Do not fork, do not modify the patch, do not change any existing container, config, or data.
 
 Inputs:
@@ -72,6 +73,7 @@ Steps, in order, stop and report on any failure:
 8. Verify the patch is in the built frontend: the served JS bundle must contain the string sortByPath and must not contain item-full-path
 
 Success means steps 4, 7, and 8 all pass. Report the image id, its size, and any step that failed with its exact error. Running the image, and replacing any live container, are separate decisions, do not do them as part of this task.
+```
 
 ## Notes
 
