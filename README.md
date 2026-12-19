@@ -1,57 +1,34 @@
 # FileBrowser Quantum patches
 
-FileBrowser Quantum is great, but getting search results are kind of clumsy. I added full paths because that is what I expect from locate. This patch shows that expectation by showing full /path with a sortable Path column in search results, and the search box goes straight to Advanced Search without multiple clicks.
-
-This is a patch and not an image, which means the base image can be used without a totally new download. This is an overlay. So make sure you apply it when new source images release.
+- FileBrowser Quantum is great, but getting search results are kind of clumsy
+- I added full paths because that is what I expect from locate
+- This patch presents that expectation by showing full /path with a sortable Path column in search results, and the search box goes straight to Advanced Search without multiple clicks
+- This is a patch and not an image, which means the base image can change beneath this patch and the patch persist.
+- Reapply this patch upon new images of filebrowser quantum.
 
 ## show-path-in-search-results.patch
 
 Base version: upstream image gtstef/filebrowser:2.1.0-stable, source tag v2.1.0-stable
 
-What it changes, all in the frontend:
+Changes are all frontend:
 
-- Advanced Search results get a real Path column, between Name and Size
+- Search defaults to Advanced Search
+- Results show Path column, between Name and Size
 - The Path column header sorts the results by path, same as the Name, Size, and Last modified headers
-- Clicking the search box opens Advanced Search straight away, no quick search dropdown
 - Pressing Enter in the search box also opens Advanced Search, with the query and current folder carried over
 - Advanced Search opens with typing focus in the Search Terms field, and focus returns there if the page itself drops it, it only leaves when the user clicks or tabs away on purpose
 
 Why: FileBrowser Quantum is a web front end over a locate style index, and locate shows paths. The stock search results page showed only names, with no way to see which folder a result lives in.
 
-## How to use, for humans
+## How I use this patch
 
-New to FileBrowser Quantum? These steps take you from nothing to a running patched copy.
+This what works for me.
 
-1. Install Docker on the machine that will run FileBrowser Quantum
-2. Open a terminal in an empty folder
-3. Get the upstream source at the version the patch is for
-
-   git clone --branch v2.1.0-stable https://github.com/gtsteffaniak/filebrowser
-
-4. Go into it
-
-   cd filebrowser
-
-5. Download the patch into that folder
-
-   curl -LO https://raw.githubusercontent.com/RaysCars/filebrowser-quantum-rayscars/main/show-path-in-search-results.patch
-
-6. Check the patch applies cleanly, then apply it
-
-   git apply --check show-path-in-search-results.patch
-   git apply show-path-in-search-results.patch
-
-7. Build your image
-
-   docker build -f _docker/Dockerfile -t filebrowser-quantum-path:2.1.0 .
-
-   On a small machine, a Raspberry Pi for example, build in stages so memory stays calm, base first, then nbuild, then the final image.
-
-8. Set up FileBrowser Quantum the normal way, config file and data folder, but use your image, filebrowser-quantum-path:2.1.0, instead of the stock gtstef/filebrowser image
-9. Start it and open it in your browser, search results now show the full path with a sortable Path column
-10. When upstream releases a new version, repeat the same steps with the new source, the patch must be applied again each time
-
-To undo the patch before building, run git apply -R show-path-in-search-results.patch
+- I run FileBrowser Quantum from an image in my docker-compose.yml
+- The patch is applied to the upstream source and an image (filebrowser-quantum-path:2* for arm64) is built from that source
+- I kept my same config and data folder. Docker-compose.yml is set to image:filebrowser-quantum-path:2.1.0
+- Search results now show the full path with a Path column I can sort
+- When a new upstream version comes out, the patch has to be applied to the new source and the image rebuilt, it does not carry over by itself, then I change the image line again
 
 ## How to use, for an agentic AI
 
