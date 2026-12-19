@@ -77,4 +77,4 @@ Success means steps 4, 7, and 8 all pass. Report the image id, its size, and any
 
 - The patch is against `v2.1.0-stable`. When upstream releases a new version, the patch needs refreshing before it will apply cleanly.
 - Upstream FileBrowser Quantum is Apache 2.0 licensed, and this patch is a derivative of its frontend code.
-- Tested on a Raspberry Pi 5, Docker, arm64. The changes are frontend only, so the platform does not matter.
+- Tested on arm64. The changes are frontend only, so the platform does not matter.
