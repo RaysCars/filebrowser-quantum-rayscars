@@ -1,0 +1,264 @@
+diff --git a/frontend/src/components/Search.vue b/frontend/src/components/Search.vue
+index 71d41ea..31b6a7f 100644
+--- a/frontend/src/components/Search.vue
++++ b/frontend/src/components/Search.vue
+@@ -247,6 +247,8 @@ export default {
+     active(isNowActive) {
+       if (isNowActive) {
+         this.resetSearchOnOpen();
++        // Patched: opening quick search goes straight to Advanced Search
++        this.openInAdvancedSearch();
+       }
+     },
+     hasPrompts(now, before) {
+@@ -527,6 +529,12 @@ export default {
+       mutations.setSearch(false);
+     },
+     keyup(event) {
++      if (event.key === "Enter" || event.keyCode === 13) {
++        if (this.value.trim().length >= globalVars.minSearchLength) {
++          this.openInAdvancedSearch();
++        }
++        return;
++      }
+       if (event.keyCode === 27) {
+         this.close(event);
+         return;
+diff --git a/frontend/src/components/files/ListingHeader.vue b/frontend/src/components/files/ListingHeader.vue
+index c6ded8f..7a1edd7 100644
+--- a/frontend/src/components/files/ListingHeader.vue
++++ b/frontend/src/components/files/ListingHeader.vue
+@@ -15,6 +15,22 @@
+       <i class="material-symbols">{{ nameIcon }}</i>
+     </p>
+ 
++    <p
++      v-if="showPath"
++      :class="{ active: pathSorted }"
++      class="path"
++      role="button"
++      tabindex="0"
++      @click="sort('path')"
++      @keydown.enter.prevent="sort('path')"
++      @keydown.space.prevent="sort('path')"
++      :title="$t('files.sortByPath')"
++      :aria-label="$t('files.sortByPath')"
++    >
++      <span>{{ $t("general.path", { suffix: "" }) }}</span>
++      <i class="material-symbols">{{ pathIcon }}</i>
++    </p>
++
+     <p
+       :class="{ active: sizeSorted }"
+       class="size"
+@@ -115,6 +131,11 @@ export default {
+       type: Boolean,
+       default: false,
+     },
++    /** When true, show a sortable Path column (advanced search results). */
++    showPath: {
++      type: Boolean,
++      default: false,
++    },
+   },
+   computed: {
+     isMobile() {
+@@ -127,6 +148,9 @@ export default {
+     nameSorted() {
+       return this.sortConfig.by === "name";
+     },
++    pathSorted() {
++      return this.sortConfig.by === "path";
++    },
+     sizeSorted() {
+       return this.sortConfig.by === "size";
+     },
+@@ -164,6 +188,12 @@ export default {
+       }
+       return "arrow_downward";
+     },
++    pathIcon() {
++      if (this.pathSorted && !this.ascOrdered) {
++        return "arrow_upward";
++      }
++      return "arrow_downward";
++    },
+     sizeIcon() {
+       if (this.sizeSorted && this.ascOrdered) {
+         return "arrow_downward";
+@@ -212,6 +242,7 @@ export default {
+       let asc = false;
+       if (
+         (field === "name" && this.nameIcon === "arrow_upward") ||
++        (field === "path" && this.pathIcon === "arrow_upward") ||
+         (field === "size" && this.sizeIcon === "arrow_upward") ||
+         (field === "modified" && this.modifiedIcon === "arrow_upward") ||
+         (field === "created" && this.createdIcon === "arrow_upward") ||
+@@ -274,6 +305,15 @@ span {
+   min-width: 0;
+ }
+ 
++.path {
++  flex: 1;
++  min-width: 0;
++}
++
++.desktop-view .path {
++  padding-left: var(--listing-col-gap);
++}
++
+ .size,
+ .modified,
+ .duration {
+diff --git a/frontend/src/components/files/ListingItem.vue b/frontend/src/components/files/ListingItem.vue
+index 3dbf0b5..87575a3 100644
+--- a/frontend/src/components/files/ListingItem.vue
++++ b/frontend/src/components/files/ListingItem.vue
+@@ -64,6 +64,7 @@
+       <p v-else class="name">
+         <span :title="nameTitle">{{ displayName }}</span>
+       </p>
++      <p v-if="showPath" class="path" :title="path">{{ path }}</p>
+       <p class="size" :data-order="humanSize">{{ humanSize }}</p>
+       <p class="modified" :title="modifiedTitle"><time :datetime="modified">{{ formattedTime }}</time></p>
+       <p v-if="showKindColumn" class="kind">{{ kindLabel }}</p>
+@@ -145,6 +146,7 @@
+       <p v-else class="name">
+         <span :title="nameTitle">{{ displayName }}</span>
+       </p>
++      <p v-if="showPath" class="path" :title="path">{{ path }}</p>
+       <p class="size" :data-order="humanSize">{{ humanSize }}</p>
+       <p class="modified" :title="modifiedTitle"><time :datetime="modified">{{ formattedTime }}</time></p>
+       <p v-if="showKindColumn" class="kind">{{ kindLabel }}</p>
+@@ -214,6 +216,10 @@ export default {
+       default: false,
+     },
+     displayFullPath: Boolean,
++    showPath: {
++      type: Boolean,
++      default: false,
++    },
+     updateGlobalState: {
+       type: Boolean,
+       default: true,
+diff --git a/frontend/src/css/listing.css b/frontend/src/css/listing.css
+index 0ffcc14..22b2102 100644
+--- a/frontend/src/css/listing.css
++++ b/frontend/src/css/listing.css
+@@ -477,6 +477,19 @@ body.rtl .listing-items {
+   white-space: nowrap;
+ }
+ 
++.listing-items.list .listing-item .path,
++.listing-items.compact .listing-item .path {
++  flex: 1;
++  min-width: 0;
++  box-sizing: border-box;
++  padding-left: var(--listing-col-gap);
++  text-align: left;
++  font-size: 0.9em;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
+ .listing-items.list .listing-item .size,
+ .listing-items.compact .listing-item .size {
+   width: var(--listing-col-size);
+diff --git a/frontend/src/i18n/en.json b/frontend/src/i18n/en.json
+index dfe5b83..c528b6f 100644
+--- a/frontend/src/i18n/en.json
++++ b/frontend/src/i18n/en.json
+@@ -223,6 +223,7 @@
+     "multipleSelectionEnabled": "Multiple selection enabled",
+     "sortByLastModified": "Sort by last modified",
+     "sortByName": "Sort by name",
++    "sortByPath": "Sort by path",
+     "sortBySize": "Sort by size",
+     "sortByType": "Sort by type",
+     "sortByDuration": "Sort by duration",
+diff --git a/frontend/src/views/tools/AdvancedSearch.vue b/frontend/src/views/tools/AdvancedSearch.vue
+index 588822d..79198fc 100644
+--- a/frontend/src/views/tools/AdvancedSearch.vue
++++ b/frontend/src/views/tools/AdvancedSearch.vue
+@@ -19,6 +19,7 @@
+                 <input
+                   v-model.trim="termInputs[idx]"
+                   class="input flex-grow-input"
++                  data-search-term-input
+                   :class="{ 'flat-right': termInputs.length > 1 }"
+                   type="search"
+                   autocomplete="off"
+@@ -180,7 +181,7 @@
+           <p>{{ $t("tools.advancedSearch.noResults") }}</p>
+         </div>
+         <div v-else class="advanced-search-listing-results">
+-          <ListingHeader class="advanced-search-inline-header" />
++          <ListingHeader class="advanced-search-inline-header" :show-path="true" />
+           <div class="advanced-search-inner no-select">
+             <div
+               ref="listingView"
+@@ -213,6 +214,7 @@
+                     :type="entry.type"
+                     :size="entry.size"
+                     :path="entry.path"
++                    :show-path="true"
+                     :reduced-opacity="false"
+                     :hash="shareInfo.hash"
+                     :has-preview="entry.hasPreview"
+@@ -240,6 +242,7 @@
+                     :type="entry.type"
+                     :size="entry.size"
+                     :path="entry.path"
++                    :show-path="true"
+                     :reduced-opacity="false"
+                     :hash="shareInfo.hash"
+                     :has-preview="entry.hasPreview"
+@@ -903,6 +906,8 @@ export default {
+         }
+       }, 520);
+     }
++
++    this.focusSearchTermsInput();
+   },
+   beforeUnmount() {
+     this.isUnmounted = true;
+@@ -1329,6 +1334,26 @@ export default {
+         },
+       });
+     },
++    focusSearchTermsInput() {
++      void this.$nextTick().then(() => {
++        if (this.isUnmounted || !this.$el) return;
++        const input = this.$el.querySelector("[data-search-term-input]");
++        if (input) input.focus();
++      });
++    },
++    restoreSearchTermsFocusIfLost() {
++      void this.$nextTick().then(() => {
++        if (this.isUnmounted || !this.$el) return;
++        // Reclaim typing focus only when the page itself dropped it, i.e.
++        // focus sits on the body (nowhere) because the focused search input
++        // was unmounted. Never steal focus from an element the user
++        // deliberately clicked or tabbed to.
++        const active = document.activeElement;
++        if (active && active !== document.body) return;
++        const input = this.$el.querySelector("[data-search-term-input]");
++        if (input) input.focus();
++      });
++    },
+     async runSearch() {
+       // Claim a sequence number first so an earlier in-flight search is stale even when this
+       // run exits early on validation.
+@@ -1481,7 +1506,10 @@ export default {
+             : this.$t("errors.internal");
+         notify.showError(this.error);
+       } finally {
+-        if (!isStale()) this.loading = false;
++        if (!isStale()) {
++          this.loading = false;
++          this.restoreSearchTermsFocusIfLost();
++        }
+       }
+     },
+   },
