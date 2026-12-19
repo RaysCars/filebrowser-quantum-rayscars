@@ -20,36 +20,43 @@ Why: FileBrowser Quantum is a web front end over a locate style index, and locat
 
 ## How to use, for humans
 
-You need git and Docker.
+New to FileBrowser Quantum? These steps take you from nothing to a running patched copy.
 
-1. Get the upstream source at the exact version this patch is for
+1. Install Docker on the machine that will run FileBrowser Quantum
+2. Open a terminal in an empty folder
+3. Get the upstream source at the version the patch is for
 
    git clone --branch v2.1.0-stable https://github.com/gtsteffaniak/filebrowser
+
+4. Go into it
+
    cd filebrowser
 
-2. Download the patch into that folder
+5. Download the patch into that folder
 
    curl -LO https://raw.githubusercontent.com/RaysCars/filebrowser-quantum-rayscars/main/show-path-in-search-results.patch
 
-3. Check the patch applies cleanly, then apply it
+6. Check the patch applies cleanly, then apply it
 
    git apply --check show-path-in-search-results.patch
    git apply show-path-in-search-results.patch
 
-4. Build the image
+7. Build your image
 
    docker build -f _docker/Dockerfile -t filebrowser-quantum-path:2.1.0 .
 
    On a small machine, a Raspberry Pi for example, build in stages so memory stays calm, base first, then nbuild, then the final image.
 
-5. Run it exactly like the stock image, same config, same data folder, only the image name changes
+8. Set up FileBrowser Quantum the normal way, config file and data folder, but use your image, filebrowser-quantum-path:2.1.0, instead of the stock gtstef/filebrowser image
+9. Start it and open it in your browser, search results now show the full path with a sortable Path column
+10. When upstream releases a new version, repeat the same steps with the new source, the patch must be applied again each time
 
 To undo the patch before building, run git apply -R show-path-in-search-results.patch
 
 ## How to use, for an agentic AI
 
 ```text
-Goal: build a patched FileBrowser Quantum image from upstream source. Do not fork, do not modify the patch, do not change any existing container, config, or data.
+Goal: build a patched FileBrowser Quantum image from upstream source for a new user. Do not fork, do not modify the patch, do not change any existing container, config, or data.
 
 Inputs:
 
@@ -62,19 +69,20 @@ Inputs:
 
 Steps, in order, stop and report on any failure:
 
-1. git clone --branch v2.1.0-stable https://github.com/gtsteffaniak/filebrowser
-2. cd filebrowser
-3. curl -LO the patch URL above, into this folder
-4. git apply --check show-path-in-search-results.patch, must exit 0, if not, stop and report the error verbatim
-5. git apply show-path-in-search-results.patch
-6. Build in three sequential stages, never in parallel, this order keeps memory low on small machines:
+1. Confirm Docker is installed and running: docker version must succeed
+2. git clone --branch v2.1.0-stable https://github.com/gtsteffaniak/filebrowser
+3. cd filebrowser
+4. curl -LO the patch URL above, into this folder
+5. git apply --check show-path-in-search-results.patch, must exit 0, if not, stop and report the error verbatim
+6. git apply show-path-in-search-results.patch
+7. Build in three sequential stages, never in parallel, this order keeps memory low on small machines:
    docker build -f _docker/Dockerfile --target base -t filebrowser-quantum-path:2.1.0 .
    docker build -f _docker/Dockerfile --target nbuild -t filebrowser-quantum-path:2.1.0 .
    docker build -f _docker/Dockerfile -t filebrowser-quantum-path:2.1.0 .
-7. Verify the image exists: docker image inspect filebrowser-quantum-path:2.1.0
-8. Verify the patch is in the built frontend: the served JS bundle must contain the string sortByPath and must not contain item-full-path
+8. Verify the image exists: docker image inspect filebrowser-quantum-path:2.1.0
+9. Verify the patch is in the built frontend: the served JS bundle must contain the string sortByPath and must not contain item-full-path
 
-Success means steps 4, 7, and 8 all pass. Report the image id, its size, and any step that failed with its exact error. Running the image, and replacing any live container, are separate decisions, do not do them as part of this task.
+Success means steps 5, 8, and 9 all pass. Report the image id, its size, and any step that failed with its exact error. Running the image, and replacing any live container, are separate decisions, do not do them as part of this task. When upstream releases a new version, this whole task repeats against the new source tag, the patch never carries over on its own.
 ```
 
 ## Notes
