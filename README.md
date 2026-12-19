@@ -16,16 +16,62 @@ What it changes, all in the frontend:
 
 Why: FileBrowser Quantum is a web front end over a locate style index, and locate shows paths. The stock search results page showed only names, with no way to see which folder a result lives in.
 
-## How to use
+## How to use, for humans
 
-```bash
-git clone --branch v2.1.0-stable https://github.com/gtsteffaniak/filebrowser
-cd filebrowser
-git apply show-path-in-search-results.patch
-docker build -f _docker/Dockerfile -t filebrowser-quantum-path:2.1.0 .
-```
+You need git and Docker.
 
-Then run the image the same way you run the stock one, same config and data folders.
+1. Get the upstream source at the exact version this patch is for
+
+   git clone --branch v2.1.0-stable https://github.com/gtsteffaniak/filebrowser
+   cd filebrowser
+
+2. Download the patch into that folder
+
+   curl -LO https://raw.githubusercontent.com/RaysCars/filebrowser-quantum-rayscars/main/show-path-in-search-results.patch
+
+3. Check the patch applies cleanly, then apply it
+
+   git apply --check show-path-in-search-results.patch
+   git apply show-path-in-search-results.patch
+
+4. Build the image
+
+   docker build -f _docker/Dockerfile -t filebrowser-quantum-path:2.1.0 .
+
+   On a small machine, a Raspberry Pi for example, build in stages so memory stays calm, base first, then nbuild, then the final image.
+
+5. Run it exactly like the stock image, same config, same data folder, only the image name changes
+
+To undo the patch before building, run git apply -R show-path-in-search-results.patch
+
+## How to use, for an agentic AI
+
+Goal: build a patched FileBrowser Quantum image from upstream source. Do not fork, do not modify the patch, do not change any existing container, config, or data.
+
+Inputs:
+
+- Upstream repo: https://github.com/gtsteffaniak/filebrowser
+- Required tag: v2.1.0-stable, the patch applies to this tag only
+- Patch URL: https://raw.githubusercontent.com/RaysCars/filebrowser-quantum-rayscars/main/show-path-in-search-results.patch
+- Patch file name: show-path-in-search-results.patch
+- Dockerfile: _docker/Dockerfile in the upstream repo
+- Output image tag: filebrowser-quantum-path:2.1.0
+
+Steps, in order, stop and report on any failure:
+
+1. git clone --branch v2.1.0-stable https://github.com/gtsteffaniak/filebrowser
+2. cd filebrowser
+3. curl -LO the patch URL above, into this folder
+4. git apply --check show-path-in-search-results.patch, must exit 0, if not, stop and report the error verbatim
+5. git apply show-path-in-search-results.patch
+6. Build in three sequential stages, never in parallel, this order keeps memory low on small machines:
+   docker build -f _docker/Dockerfile --target base -t filebrowser-quantum-path:2.1.0 .
+   docker build -f _docker/Dockerfile --target nbuild -t filebrowser-quantum-path:2.1.0 .
+   docker build -f _docker/Dockerfile -t filebrowser-quantum-path:2.1.0 .
+7. Verify the image exists: docker image inspect filebrowser-quantum-path:2.1.0
+8. Verify the patch is in the built frontend: the served JS bundle must contain the string sortByPath and must not contain item-full-path
+
+Success means steps 4, 7, and 8 all pass. Report the image id, its size, and any step that failed with its exact error. Running the image, and replacing any live container, are separate decisions, do not do them as part of this task.
 
 ## Notes
 
