@@ -1,6 +1,6 @@
 # FileBrowser Quantum patches
 
-FileBrowser Quantum is great, but getting search results is kind of clumsy. I added full paths because that is what I expect from locate. This patch shows that expectation by showing the full path with a sortable Path column in search results, and the search box goes straight to Advanced Search without multiple clicks.
+FileBrowser Quantum is great, but getting search results are kind of clumsy. I added full paths because that is what I expect from locate. This patch shows that expectation by showing full /path with a sortable Path column in search results, and the search box goes straight to Advanced Search without multiple clicks.
 
 This is a patch and not an image, which means the base image can be used without a totally new download. This is an overlay. So make sure you apply it when new source images release.
 
