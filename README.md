@@ -4,7 +4,7 @@ Public patches for [FileBrowser Quantum](https://github.com/gtsteffaniak/filebro
 
 ## show-path-in-search-results.patch
 
-Base version: upstream tag `v2.1.0-stable`
+Base version: upstream image gtstef/filebrowser:2.1.0-stable, source tag v2.1.0-stable
 
 What it changes, all in the frontend:
 
