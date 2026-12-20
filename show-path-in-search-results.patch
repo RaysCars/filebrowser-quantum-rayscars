@@ -1,3 +1,203 @@
+diff --git a/backend/internal/web/httpRouter.go b/backend/internal/web/httpRouter.go
+index 9642356..e588923 100644
+--- a/backend/internal/web/httpRouter.go
++++ b/backend/internal/web/httpRouter.go
+@@ -124,6 +124,7 @@ func configureHTTPRouter(router, api, publicRoutes, publicApi *http.ServeMux) {
+ 	api.HandleFunc("GET /settings/analytics/preview", withTimeout(time30s, withAdminHelper(settingsAnalyticsPreviewHandler)))
+ 	api.HandleFunc("GET /settings/source", withTimeout(time5s, withUserHelper(settingsSourceGetHandler)))
+ 	api.HandleFunc("PATCH /settings/source", withTimeout(time5s, withAdminHelper(settingsSourcePatchHandler)))
++	api.HandleFunc("POST /settings/rescan", withAdmin(settingsRescanHandler))
+ 	api.HandleFunc("GET /settings/sources", withUser(getSourceInfoHandler))
+ 	api.HandleFunc("GET /settings/user-defaults", withTimeout(time5s, withUserHelper(settingsUserDefaultsGetHandler)))
+ 	api.HandleFunc("PATCH /settings/user-defaults", withTimeout(time5s, withAdminHelper(settingsUserDefaultsPatchHandler)))
+diff --git a/backend/internal/web/rescan.go b/backend/internal/web/rescan.go
+new file mode 100644
+index 0000000..10bb7e9
+--- /dev/null
++++ b/backend/internal/web/rescan.go
+@@ -0,0 +1,38 @@
++package web
++
++import (
++	"fmt"
++	"net/http"
++
++	"github.com/gtsteffaniak/filebrowser/backend/pkg/indexing"
++	"github.com/gtsteffaniak/filebrowser/backend/pkg/settings"
++)
++
++// settingsRescanHandler starts a full rescan of one source (?source=name),
++// or of every source when no source is given. Admin only, enforced by the
++// route middleware. It never runs the scan inline; RequestRescan starts it
++// in the background and reports per-source started/busy state.
++func settingsRescanHandler(w http.ResponseWriter, r *http.Request, d *Context) (int, error) {
++	names := []string{}
++	if src := r.URL.Query().Get("source"); src != "" {
++		names = append(names, src)
++	} else {
++		for _, s := range settings.Config.Server.Sources {
++			names = append(names, s.Name)
++		}
++	}
++	started := []string{}
++	busy := []string{}
++	for _, name := range names {
++		idx := indexing.GetIndex(name)
++		if idx == nil {
++			return http.StatusNotFound, fmt.Errorf("source not found: %s", name)
++		}
++		if idx.RequestRescan() {
++			started = append(started, name)
++		} else {
++			busy = append(busy, name)
++		}
++	}
++	return RenderJSON(w, r, map[string][]string{"started": started, "busy": busy})
++}
+diff --git a/backend/pkg/indexing/indexingFiles.go b/backend/pkg/indexing/indexingFiles.go
+index fe1e408..b278093 100644
+--- a/backend/pkg/indexing/indexingFiles.go
++++ b/backend/pkg/indexing/indexingFiles.go
+@@ -127,6 +127,7 @@ type Index struct {
+ 	schedulerStop     chan struct{}
+ 	schedulerStopOnce sync.Once
+ 	schedulerBatch    int // >0: serial pass in progress; suppresses PostScan inside executeScan
++	rescanRunning     bool // true while a manual rescan pass is running
+ 	// In-memory folder size tracking (not stored in SQLite)
+ 	folderSizes         map[string]uint64   // path -> size (in-memory only, calculated from children)
+ 	folderSizesUnsynced map[string]struct{} // Tracks which folder sizes have changed since last DB sync
+diff --git a/backend/pkg/indexing/rescan.go b/backend/pkg/indexing/rescan.go
+new file mode 100644
+index 0000000..689d778
+--- /dev/null
++++ b/backend/pkg/indexing/rescan.go
+@@ -0,0 +1,26 @@
++package indexing
++
++import "github.com/gtsteffaniak/go-logger/logger"
++
++// RequestRescan starts a full serial scan pass over every scanner in this
++// index, in the background. It returns false when a scan is already running
++// for this index, whether scheduled or manual.
++func (idx *Index) RequestRescan() bool {
++	idx.mu.Lock()
++	if idx.rescanRunning || idx.activeScannerPath != "" || idx.schedulerBatch > 0 {
++		idx.mu.Unlock()
++		return false
++	}
++	idx.rescanRunning = true
++	idx.mu.Unlock()
++	go func() {
++		defer func() {
++			idx.mu.Lock()
++			idx.rescanRunning = false
++			idx.mu.Unlock()
++		}()
++		logger.Infof("[%s] manual rescan requested", idx.Name)
++		idx.runSerialScanPass()
++	}()
++	return true
++}
+diff --git a/frontend/src/api/settings.js b/frontend/src/api/settings.js
+index c0e5164..5b2e351 100644
+--- a/frontend/src/api/settings.js
++++ b/frontend/src/api/settings.js
+@@ -148,3 +148,11 @@ export async function patchShareDefaults(partial) {
+     headers: { "Content-Type": "application/json" },
+   });
+ }
++
++export async function rescanIndex(source = "") {
++  const params = source ? { source } : {};
++  const res = await fetchURL(getApiPath("settings/rescan", params), {
++    method: "POST",
++  });
++  return res.json();
++}
+diff --git a/frontend/src/components/ScanProgress.vue b/frontend/src/components/ScanProgress.vue
+new file mode 100644
+index 0000000..9e22e59
+--- /dev/null
++++ b/frontend/src/components/ScanProgress.vue
+@@ -0,0 +1,78 @@
++<template>
++  <button
++    v-if="scanning"
++    class="scan-indicator"
++    :title="$t('settings.rescanIndex')"
++    @click="goToRescan"
++  >
++    <span class="material-symbols-outlined scan-indicator-icon">refresh</span>
++  </button>
++</template>
++
++<script>
++import { settingsApi } from "@/api";
++import { state } from "@/store";
++import { router } from "@/router";
++
++export default {
++  name: "ScanProgress",
++  data() {
++    return { scanning: false, timer: null };
++  },
++  mounted() {
++    if (state.user?.permissions?.admin) {
++      this.poll();
++      this.timer = setInterval(this.poll, 3000);
++    }
++  },
++  beforeUnmount() {
++    if (this.timer) clearInterval(this.timer);
++  },
++  methods: {
++    async poll() {
++      try {
++        const data = await settingsApi.sources();
++        this.scanning = Object.values(data || {}).some(
++          (info) => info.status === "indexing"
++        );
++      } catch (e) {
++        // Stay quiet on errors.
++      }
++    },
++    goToRescan() {
++      void router.push({ path: "/settings", hash: "#rescan-main" }, () => {});
++    },
++  },
++};
++</script>
++
++<style scoped>
++.scan-indicator {
++  position: fixed;
++  top: 64px;
++  right: 16px;
++  z-index: 1200;
++  width: 44px;
++  height: 44px;
++  border-radius: 50%;
++  border: none;
++  background: #e5484d;
++  color: #fff;
++  cursor: pointer;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
++}
++.scan-indicator-icon {
++  animation: scan-spin 1.2s linear infinite;
++}
++@keyframes scan-spin {
++  from {
++    transform: rotate(0deg);
++  }
++  to {
++    transform: rotate(360deg);
++  }
++}
++</style>
 diff --git a/frontend/src/components/Search.vue b/frontend/src/components/Search.vue
 index 71d41ea..31b6a7f 100644
 --- a/frontend/src/components/Search.vue
@@ -141,6 +341,41 @@ index 3dbf0b5..87575a3 100644
      updateGlobalState: {
        type: Boolean,
        default: true,
+diff --git a/frontend/src/components/sidebar/Settings.vue b/frontend/src/components/sidebar/Settings.vue
+index ce98141..92e6a98 100644
+--- a/frontend/src/components/sidebar/Settings.vue
++++ b/frontend/src/components/sidebar/Settings.vue
+@@ -69,15 +69,16 @@
+       role="button"
+       tabindex="0"
+       class="card item clickable settings-card"
+-      @click="setView(`${setting.id}-main`)"
+-      @keydown.enter.prevent="!$event.repeat && setView(`${setting.id}-main`)"
++      @click="onSettingClick(setting)"
++      @keydown.enter.prevent="!$event.repeat && onSettingClick(setting)"
+       @keydown.space.prevent
+-      @keyup.space="setView(`${setting.id}-main`)"
++      @keyup.space="onSettingClick(setting)"
+       :class="{
+         hidden: !shouldShow(setting),
+         'active-settings': active(`${setting.id}-main`),
+       }">
+-      <span v-if="shouldShow(setting)" class="settings-item-content">
++      <span v-if="shouldShow(setting)" class="settings-item-content"
++        :style="setting.id === 'rescan' ? 'color: #e5484d; font-weight: 700;' : ''">
+         <span class="material-symbols-outlined settings-icon">{{ setting.icon }}</span>
+         {{ settingLabel(setting) }}
+       </span>
+@@ -122,6 +123,9 @@ export default {
+     requestAnimationFrame(() => this.syncExpanded());
+   },
+   methods: {
++    onSettingClick(setting) {
++      this.setView(`${setting.id}-main`);
++    },
+     syncExpanded() {
+       for (const setting of this.expandableSettings) {
+         this.expandedSections[setting.id] = this.isSectionActive(setting) && this.canExpand(setting);
 diff --git a/frontend/src/css/listing.css b/frontend/src/css/listing.css
 index 0ffcc14..22b2102 100644
 --- a/frontend/src/css/listing.css
@@ -166,7 +401,7 @@ index 0ffcc14..22b2102 100644
  .listing-items.compact .listing-item .size {
    width: var(--listing-col-size);
 diff --git a/frontend/src/i18n/en.json b/frontend/src/i18n/en.json
-index dfe5b83..c528b6f 100644
+index dfe5b83..ed3b898 100644
 --- a/frontend/src/i18n/en.json
 +++ b/frontend/src/i18n/en.json
 @@ -223,6 +223,7 @@
@@ -177,6 +412,282 @@ index dfe5b83..c528b6f 100644
      "sortBySize": "Sort by size",
      "sortByType": "Sort by type",
      "sortByDuration": "Sort by duration",
+@@ -654,6 +655,21 @@
+     "analyticsLoadFailed": "Failed to load analytics settings",
+     "analyticsUpdateFailed": "Failed to update analytics settings",
+     "analyticsPreviewFailed": "Failed to load analytics diagnostic info",
++    "rescanIndex": "Rescan index",
++    "scanIndexing": "Indexing",
++    "scanFilesCounted": "files counted",
++    "scanElapsed": "elapsed",
++    "scanDone": "Done, Last Scanned",
++    "scanStatus": "Status",
++    "scanFiles": "Files",
++    "scanLastScanned": "Last Scanned",
++    "scanRescanNow": "Rescan now",
++    "scanRescanAll": "Rescan all sources",
++    "scanReady": "Ready",
++    "rescanIndexDescription": "Run a full scan of every source now, instead of waiting for the next scheduled scan.",
++    "rescanStarted": "Rescan started",
++    "rescanBusy": "A scan is already running",
++    "rescanFailed": "Failed to start rescan",
+     "enterPassword": "Enter password",
+     "enterPasswordAgain": "Enter the password again",
+     "passwordRequirementsMatch": "Passwords match",
+diff --git a/frontend/src/utils/constants.js b/frontend/src/utils/constants.js
+index ee757ef..ff0105f 100644
+--- a/frontend/src/utils/constants.js
++++ b/frontend/src/utils/constants.js
+@@ -45,6 +45,7 @@ const settings = [
+     ],
+   },
+   { id: 'systemAdmin', label: 'settings.systemAdmin', component: 'SystemAdmin', permissions: { admin: true }, icon: 'admin_panel_settings' },
++  { id: 'rescan', label: 'settings.rescanIndex', component: 'RescanSettings', permissions: { admin: true }, icon: 'refresh' },
+ ];
+ 
+ // Mark composed labels as used for i18n lint checks.
+diff --git a/frontend/src/views/Layout.vue b/frontend/src/views/Layout.vue
+index 97889b9..5a1504f 100644
+--- a/frontend/src/views/Layout.vue
++++ b/frontend/src/views/Layout.vue
+@@ -10,6 +10,7 @@
+       <div v-bind:style="{ width: `${this.progress}%` }"></div>
+     </div>
+     <defaultBar></defaultBar>
++    <ScanProgress />
+     <sidebar v-if="!invalidShare"></sidebar>
+     <Scrollbar id="main" :class="{
+       moveWithSidebar: moveWithSidebar.shouldMove,
+@@ -33,6 +34,7 @@
+ 
+ <script>
+ import defaultBar from "./bars/Default.vue";
++import ScanProgress from "@/components/ScanProgress.vue";
+ import Prompts from "@/components/prompts/Prompts.vue";
+ import Sidebar from "@/components/sidebar/Sidebar.vue";
+ import ContextMenu from "@/components/ContextMenu.vue";
+@@ -68,6 +70,7 @@ export default {
+     PopupPreview,
+     Shelf,
+     Search,
++    ScanProgress,
+   },
+   data() {
+     return {
+diff --git a/frontend/src/views/Settings.vue b/frontend/src/views/Settings.vue
+index 95d177e..6f71802 100644
+--- a/frontend/src/views/Settings.vue
++++ b/frontend/src/views/Settings.vue
+@@ -32,6 +32,7 @@ import UserSettings from "@/views/settings/Users.vue";
+ import FileLoading from "@/views/settings/FileLoading.vue";
+ import ApiKeys from "@/views/settings/Api.vue";
+ import SystemAdmin from "@/views/settings/SystemAdmin.vue";
++import RescanSettings from "@/views/settings/Rescan.vue";
+ import NotificationsSettings from "@/views/settings/Notifications.vue";
+ import LoadingSpinner from "@/components/LoadingSpinner.vue";
+ import { getObjectProperty } from '@/utils/object.js';
+@@ -50,6 +51,7 @@ export default {
+     FileLoading,
+     UserSettings,
+     SystemAdmin,
++    RescanSettings,
+     NotificationsSettings,
+     LoadingSpinner,
+   },
+diff --git a/frontend/src/views/settings/Rescan.vue b/frontend/src/views/settings/Rescan.vue
+new file mode 100644
+index 0000000..a799500
+--- /dev/null
++++ b/frontend/src/views/settings/Rescan.vue
+@@ -0,0 +1,188 @@
++<template>
++  <div class="rescan-page">
++    <div class="rescan-head">
++      <h2>{{ $t("settings.rescanIndex") }}</h2>
++      <button class="rescan-all-btn" @click="rescanAll">{{ $t("settings.scanRescanAll") }}</button>
++    </div>
++    <div v-for="s in sourceList" :key="s.name" class="rescan-card">
++      <div class="rescan-card-head">
++        <span class="rescan-name">{{ s.name }}</span>
++        <span class="rescan-pct" v-if="s.status === 'indexing'">{{ s.percent }}%</span>
++      </div>
++      <div class="rescan-track" v-if="s.status === 'indexing'">
++        <div class="rescan-fill" :style="{ width: s.percent + '%' }"></div>
++      </div>
++      <div class="rescan-rows">
++        <div>{{ $t("settings.scanStatus") }}: {{ s.status === 'indexing' ? $t("settings.scanIndexing") : $t("settings.scanReady") }}</div>
++        <div>{{ $t("settings.scanFiles") }}: {{ (s.numFiles || 0).toLocaleString() }}</div>
++        <div>{{ $t("settings.scanLastScanned") }}: {{ formatTime(s.lastScanned) }}</div>
++        <div v-if="s.status === 'indexing'">{{ s.countedText }}</div>
++      </div>
++      <button class="rescan-btn" :disabled="s.status === 'indexing'" @click="rescanOne(s.name)">
++        {{ $t("settings.scanRescanNow") }}
++      </button>
++    </div>
++  </div>
++</template>
++
++<script>
++import { settingsApi } from "@/api";
++import { rescanIndex } from "@/api/settings";
++import { notify } from "@/notify";
++
++export default {
++  name: "RescanSettings",
++  data() {
++    return { sources: {}, baselines: {}, startedAt: {}, timer: null };
++  },
++  computed: {
++    sourceList() {
++      return Object.entries(this.sources).map(([name, info]) => {
++        const counted = info.numFiles || 0;
++        let percent = 0;
++        let countedText = "";
++        if (info.status === "indexing") {
++          const baseline = this.baselines[name] || counted;
++          const total = Math.max(baseline, counted);
++          percent = total > 0 ? Math.min(99, Math.floor((counted / total) * 100)) : 0;
++          const secs = this.startedAt[name]
++            ? Math.floor((Date.now() - this.startedAt[name]) / 1000)
++            : 0;
++          countedText =
++            counted.toLocaleString() + " " + this.$t("settings.scanFilesCounted") +
++            ", " + secs + "s " + this.$t("settings.scanElapsed");
++        }
++        return { name, ...info, percent, countedText };
++      });
++    },
++  },
++  mounted() {
++    this.poll();
++    this.timer = setInterval(this.poll, 3000);
++  },
++  beforeUnmount() {
++    if (this.timer) clearInterval(this.timer);
++  },
++  methods: {
++    formatTime(ts) {
++      if (!ts) return "-";
++      const d = new Date(ts);
++      return isNaN(d.getTime()) ? "-" : d.toLocaleString();
++    },
++    async poll() {
++      try {
++        const data = await settingsApi.sources();
++        for (const [name, info] of Object.entries(data || {})) {
++          if (info.status === "indexing") {
++            if (!this.startedAt[name]) this.startedAt[name] = Date.now();
++            if (!this.baselines[name]) this.baselines[name] = info.numFiles || 0;
++          } else {
++            if (info.numFiles) this.baselines[name] = info.numFiles;
++            delete this.startedAt[name];
++          }
++        }
++        this.sources = data || {};
++      } catch (e) {
++        // Stay quiet; the next poll retries.
++      }
++    },
++    async rescanOne(name) {
++      try {
++        const result = await rescanIndex(name);
++        if (result.started && result.started.length > 0) {
++          notify.showSuccessToast(this.$t("settings.rescanStarted"));
++        } else {
++          notify.showErrorToast(this.$t("settings.rescanBusy"));
++        }
++      } catch (e) {
++        notify.showErrorToast(e?.message || this.$t("settings.rescanFailed"));
++      }
++      this.poll();
++    },
++    async rescanAll() {
++      try {
++        const result = await rescanIndex();
++        if (result.started && result.started.length > 0) {
++          notify.showSuccessToast(this.$t("settings.rescanStarted"));
++        } else {
++          notify.showErrorToast(this.$t("settings.rescanBusy"));
++        }
++      } catch (e) {
++        notify.showErrorToast(e?.message || this.$t("settings.rescanFailed"));
++      }
++      this.poll();
++    },
++  },
++};
++</script>
++
++<style scoped>
++.rescan-page {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 8px 4px;
++}
++.rescan-head {
++  display: flex;
++  justify-content: space-between;
++  align-items: center;
++}
++.rescan-card {
++  border: 1px solid rgba(127, 127, 127, 0.35);
++  border-left: 6px solid #e5484d;
++  border-radius: 10px;
++  padding: 12px 14px;
++}
++.rescan-card-head {
++  display: flex;
++  justify-content: space-between;
++  align-items: baseline;
++}
++.rescan-name {
++  font-size: 16px;
++  font-weight: 700;
++}
++.rescan-pct {
++  font-size: 16px;
++  font-weight: 700;
++  color: #e5484d;
++}
++.rescan-track {
++  background: rgba(127, 127, 127, 0.3);
++  border-radius: 6px;
++  height: 14px;
++  overflow: hidden;
++  margin-top: 8px;
++}
++.rescan-fill {
++  height: 100%;
++  background: #e5484d;
++  transition: width 0.4s;
++}
++.rescan-rows {
++  margin-top: 8px;
++  font-size: 13px;
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++}
++.rescan-btn,
++.rescan-all-btn {
++  margin-top: 10px;
++  background: #e5484d;
++  color: #fff;
++  border: none;
++  border-radius: 8px;
++  padding: 8px 14px;
++  font-weight: 700;
++  cursor: pointer;
++}
++.rescan-btn:disabled {
++  opacity: 0.5;
++  cursor: default;
++}
++.rescan-all-btn {
++  margin-top: 0;
++}
++</style>
 diff --git a/frontend/src/views/tools/AdvancedSearch.vue b/frontend/src/views/tools/AdvancedSearch.vue
 index 588822d..79198fc 100644
 --- a/frontend/src/views/tools/AdvancedSearch.vue
