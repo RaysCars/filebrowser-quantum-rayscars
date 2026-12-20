@@ -401,7 +401,7 @@ index 0ffcc14..22b2102 100644
  .listing-items.compact .listing-item .size {
    width: var(--listing-col-size);
 diff --git a/frontend/src/i18n/en.json b/frontend/src/i18n/en.json
-index dfe5b83..ed3b898 100644
+index dfe5b83..c20e49d 100644
 --- a/frontend/src/i18n/en.json
 +++ b/frontend/src/i18n/en.json
 @@ -223,6 +223,7 @@
@@ -412,11 +412,12 @@ index dfe5b83..ed3b898 100644
      "sortBySize": "Sort by size",
      "sortByType": "Sort by type",
      "sortByDuration": "Sort by duration",
-@@ -654,6 +655,21 @@
+@@ -654,6 +655,22 @@
      "analyticsLoadFailed": "Failed to load analytics settings",
      "analyticsUpdateFailed": "Failed to update analytics settings",
      "analyticsPreviewFailed": "Failed to load analytics diagnostic info",
 +    "rescanIndex": "Rescan index",
++    "reindexButton": "Reindex",
 +    "scanIndexing": "Indexing",
 +    "scanFilesCounted": "files counted",
 +    "scanElapsed": "elapsed",
@@ -689,7 +690,7 @@ index 0000000..a799500
 +}
 +</style>
 diff --git a/frontend/src/views/tools/AdvancedSearch.vue b/frontend/src/views/tools/AdvancedSearch.vue
-index 588822d..79198fc 100644
+index 588822d..27b9de3 100644
 --- a/frontend/src/views/tools/AdvancedSearch.vue
 +++ b/frontend/src/views/tools/AdvancedSearch.vue
 @@ -19,6 +19,7 @@
@@ -700,7 +701,17 @@ index 588822d..79198fc 100644
                    :class="{ 'flat-right': termInputs.length > 1 }"
                    type="search"
                    autocomplete="off"
-@@ -180,7 +181,7 @@
+@@ -157,6 +158,9 @@
+             </div>
+ 
+             <div class="advanced-search-actions-row">
++              <button v-if="canRescan" type="button" class="button reindex-button" @click="reindexSelected">
++                {{ $t("settings.reindexButton") }}
++              </button>
+               <button type="submit" class="button search-submit" :disabled="loading" :aria-busy="loading">
+                 <i v-if="loading" class="material-symbols spin">autorenew</i>
+                 <span v-else>{{ $t("general.search") }}</span>
+@@ -180,7 +184,7 @@
            <p>{{ $t("tools.advancedSearch.noResults") }}</p>
          </div>
          <div v-else class="advanced-search-listing-results">
@@ -709,7 +720,7 @@ index 588822d..79198fc 100644
            <div class="advanced-search-inner no-select">
              <div
                ref="listingView"
-@@ -213,6 +214,7 @@
+@@ -213,6 +217,7 @@
                      :type="entry.type"
                      :size="entry.size"
                      :path="entry.path"
@@ -717,7 +728,7 @@ index 588822d..79198fc 100644
                      :reduced-opacity="false"
                      :hash="shareInfo.hash"
                      :has-preview="entry.hasPreview"
-@@ -240,6 +242,7 @@
+@@ -240,6 +245,7 @@
                      :type="entry.type"
                      :size="entry.size"
                      :path="entry.path"
@@ -725,7 +736,25 @@ index 588822d..79198fc 100644
                      :reduced-opacity="false"
                      :hash="shareInfo.hash"
                      :has-preview="entry.hasPreview"
-@@ -903,6 +906,8 @@ export default {
+@@ -261,6 +267,7 @@
+ 
+ <script>
+ import { toolsApi } from "@/api";
++import { rescanIndex } from "@/api/settings";
+ import { notify } from "@/notify/index.ts";
+ import { router } from "@/router";
+ import { state, getters, mutations } from "@/store";
+@@ -599,6 +606,9 @@ export default {
+         .filter((name) => getObjectProperty(this.sourceEnabledFlags, name) === true)
+         .sort();
+     },
++    canRescan() {
++      return !!state.user?.permissions?.admin;
++    },
+     sourceOptions() {
+       return this.sourceNameList.map((name) => ({
+         value: name,
+@@ -903,6 +913,8 @@ export default {
          }
        }, 520);
      }
@@ -734,7 +763,7 @@ index 588822d..79198fc 100644
    },
    beforeUnmount() {
      this.isUnmounted = true;
-@@ -1329,6 +1334,26 @@ export default {
+@@ -1329,6 +1341,48 @@ export default {
          },
        });
      },
@@ -758,10 +787,32 @@ index 588822d..79198fc 100644
 +        if (input) input.focus();
 +      });
 +    },
++    async reindexSelected() {
++      try {
++        const names = Array.isArray(this.activeSources) ? this.activeSources : [];
++        let started = [];
++        if (names.length === 0 || names.length === this.sourceNameList.length) {
++          const r = await rescanIndex();
++          started = r.started || [];
++        } else {
++          for (const n of names) {
++            const r = await rescanIndex(n);
++            if (r.started) started.push(...r.started);
++          }
++        }
++        if (started.length > 0) {
++          notify.showSuccessToast(this.$t("settings.rescanStarted"));
++        } else {
++          notify.showErrorToast(this.$t("settings.rescanBusy"));
++        }
++      } catch (e) {
++        notify.showErrorToast(e?.message || this.$t("settings.rescanFailed"));
++      }
++    },
      async runSearch() {
        // Claim a sequence number first so an earlier in-flight search is stale even when this
        // run exits early on validation.
-@@ -1481,7 +1506,10 @@ export default {
+@@ -1481,7 +1535,10 @@ export default {
              : this.$t("errors.internal");
          notify.showError(this.error);
        } finally {
@@ -773,3 +824,17 @@ index 588822d..79198fc 100644
        }
      },
    },
+@@ -1628,6 +1685,13 @@ export default {
+   margin-top: 0.35rem;
+ }
+ 
++.reindex-button {
++  border: 2px solid #e5484d !important;
++  color: #e5484d !important;
++  font-weight: 700;
++  background: transparent !important;
++  margin-right: 10px;
++}
+ .advanced-search-actions-row {
+   display: flex;
+   align-items: center;
