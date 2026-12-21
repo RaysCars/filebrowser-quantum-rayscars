@@ -1,21 +1,260 @@
+diff --git a/backend/internal/web/duplicates.go b/backend/internal/web/duplicates.go
+index cbb3a0c..a65fff7 100644
+--- a/backend/internal/web/duplicates.go
++++ b/backend/internal/web/duplicates.go
+@@ -2,6 +2,7 @@ package web
+ 
+ import (
+ 	"crypto/md5"
++	"crypto/sha256"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -9,6 +10,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 	"unicode"
+ 
+@@ -26,6 +28,9 @@ import (
+ // This is separate from the index's scanMutex to avoid conflicts with indexing
+ var duplicateSearchMutex sync.Mutex
+ 
++// duplicateStopRequested is set by the stop endpoint to end a running search early
++var duplicateStopRequested atomic.Bool
++
+ // Safety limits to prevent resource exhaustion and server attacks
+ const (
+ 	maxGroups             = 500               // Limit total duplicate groups returned
+@@ -74,6 +79,7 @@ type duplicatesOptions struct {
+ 	combinedPath string
+ 	minSize      int64
+ 	useChecksum  bool
++	useSha256    bool
+ 	username     string
+ }
+ 
+@@ -90,6 +96,9 @@ type duplicateProcessingStats struct {
+ 
+ // shouldStop checks if processing should stop due to resource limits
+ func (s *duplicateProcessingStats) shouldStop() (bool, string) {
++	if duplicateStopRequested.Load() {
++		return true, "search stopped by user"
++	}
+ 	elapsed := time.Since(s.startTime)
+ 
+ 	if elapsed > maxProcessingTime {
+@@ -202,7 +211,7 @@ func duplicatesHandler(w http.ResponseWriter, r *http.Request, d *Context) (int,
+ 
+ 	// Generate cache key from all input parameters that affect results
+ 	// Checksums are always enabled, so cache key doesn't need to include that flag
+-	cacheKey := fmt.Sprintf("%s:%s:%s:%d", index.Path, opts.combinedPath, opts.username, opts.minSize)
++	cacheKey := fmt.Sprintf("%s:%s:%s:%d:sha256=%v", index.Path, opts.combinedPath, opts.username, opts.minSize, opts.useSha256)
+ 
+ 	// Check cache first (before acquiring mutex)
+ 	if cachedResults, ok := duplicateResultsCache.Get(cacheKey); ok {
+@@ -232,13 +241,20 @@ func duplicatesHandler(w http.ResponseWriter, r *http.Request, d *Context) (int,
+ 		return RenderJSON(w, r, cachedResults)
+ 	}
+ 
++	duplicateStopRequested.Store(false)
++
+ 	// Find duplicates using index-native approach with resource limits
+ 	// This avoids creating SearchResult objects until we know the final limited set
+ 	stats := &duplicateProcessingStats{
+ 		startTime:       time.Now(),
+ 		uniqueChecksums: make(map[string]bool),
+ 	}
+-	duplicateGroups := findDuplicatesInIndex(index, opts, stats)
++	var duplicateGroups []duplicateGroup
++	if opts.useSha256 {
++		duplicateGroups = findDuplicatesBySha256(index, opts, stats)
++	} else {
++		duplicateGroups = findDuplicatesInIndex(index, opts, stats)
++	}
+ 
+ 	// Log resource usage for monitoring
+ 	uniqueChecksumCount := len(stats.uniqueChecksums)
+@@ -579,6 +595,134 @@ func mergeGroupsByChecksum(groups []duplicateGroupWithChecksums) []duplicateGrou
+ 	return merged
+ }
+ 
++
++// computeFullSha256 returns the full SHA-256 hash of a file, cached by path, size and modtime.
++func computeFullSha256(sourcePath, filePath string, size int64, modTime time.Time) (string, error) {
++	cacheKey := fmt.Sprintf("%s:%s:%d:%d:sha256", sourcePath, filePath, size, modTime.Unix())
++	if cached, ok := checksumCache.Get(cacheKey); ok {
++		return cached, nil
++	}
++	file, err := os.Open(filePath)
++	if err != nil {
++		return "", err
++	}
++	defer file.Close()
++	hash := sha256.New()
++	if _, err := io.Copy(hash, file); err != nil {
++		return "", err
++	}
++	checksum := fmt.Sprintf("%x", hash.Sum(nil))
++	checksumCache.Set(cacheKey, checksum)
++	return checksum, nil
++}
++
++// findDuplicatesBySha256 groups files by size from the index first, then hashes
++// only the size-matched files with a full SHA-256 and groups by that hash.
++// No filename similarity and no MIME type filter are applied.
++func findDuplicatesBySha256(index *indexing.Index, opts *duplicatesOptions, stats *duplicateProcessingStats) []duplicateGroup {
++	indexDB := indexing.GetIndexDB()
++	pathPrefix := opts.combinedPath
++	sizes, _, err := indexDB.GetSizeGroupsForDuplicates(opts.source, opts.minSize, pathPrefix)
++	if err != nil {
++		logger.Errorf("[Duplicates] Failed to query size groups: %v", err)
++		return []duplicateGroup{}
++	}
++	duplicateGroups := []duplicateGroup{}
++	for batchStart := 0; batchStart < len(sizes); batchStart += bulkSizeQueryLimit {
++		if shouldStop, reason := stats.shouldStop(); shouldStop {
++			stats.stopped = true
++			stats.stopReason = reason
++			break
++		}
++		if len(duplicateGroups) >= maxGroups {
++			break
++		}
++		batchEnd := batchStart + bulkSizeQueryLimit
++		if batchEnd > len(sizes) {
++			batchEnd = len(sizes)
++		}
++		sizeBatch := sizes[batchStart:batchEnd]
++		filesBySize, err := indexDB.GetFilesForMultipleSizes(opts.source, sizeBatch, pathPrefix)
++		if err != nil {
++			logger.Errorf("[Duplicates] Failed to bulk query files for %d sizes: %v", len(sizeBatch), err)
++			continue
++		}
++		for _, size := range sizeBatch {
++			files, ok := filesBySize[size]
++			delete(filesBySize, size)
++			if !ok || len(files) < 2 {
++				continue
++			}
++			stats.sizeGroupsProcessed++
++			stats.filesScanned += len(files)
++			files = filterFilesByPermission(files, index, opts.username)
++			if len(files) < 2 {
++				continue
++			}
++			byHash := make(map[string][]*iteminfo.FileInfo)
++			for _, file := range files {
++				if shouldStop, reason := stats.shouldStop(); shouldStop {
++					stats.stopped = true
++					stats.stopReason = reason
++					break
++				}
++				if file.Size != size {
++					continue
++				}
++				filePath := filepath.Join(index.Path, file.Path)
++				sum, err := computeFullSha256(index.Path, filePath, size, file.ModTime)
++				if err != nil {
++					continue
++				}
++				stats.checksumOperations++
++				stats.uniqueChecksums[sum] = true
++				byHash[sum] = append(byHash[sum], file)
++			}
++			for sum, groupFiles := range byHash {
++				if len(groupFiles) < 2 {
++					continue
++				}
++				_ = sum
++				resultGroup := make([]*indexing.SearchResult, 0, len(groupFiles))
++				for _, fileInfo := range groupFiles {
++					adjustedPath := "/" + strings.TrimPrefix(fileInfo.Path, opts.combinedPath)
++					result := &indexing.SearchResult{
++						Path:       adjustedPath,
++						Source:     opts.source,
++						Type:       fileInfo.Type,
++						Size:       fileInfo.Size,
++						Modified:   fileInfo.ModTime.Format(time.RFC3339),
++						HasPreview: fileInfo.HasPreview,
++					}
++					if fileInfo.Created != nil {
++						result.Created = fileInfo.Created.Format(time.RFC3339)
++					}
++					resultGroup = append(resultGroup, result)
++				}
++				if len(resultGroup) >= 2 {
++					duplicateGroups = append(duplicateGroups, duplicateGroup{Size: size, Count: len(resultGroup), Files: resultGroup})
++				}
++				if len(duplicateGroups) >= maxGroups {
++					break
++				}
++			}
++			if stats.stopped || len(duplicateGroups) >= maxGroups {
++				break
++			}
++		}
++	}
++	return duplicateGroups
++}
++
++
++// duplicatesStopHandler asks a running duplicate search to stop early.
++// The running search checks the flag between files and batches and returns
++// the groups found so far with the incomplete flag set.
++func duplicatesStopHandler(w http.ResponseWriter, r *http.Request, d *Context) (int, error) {
++	duplicateStopRequested.Store(true)
++	return RenderJSON(w, r, map[string]bool{"stopped": true})
++}
++
+ func prepDuplicatesOptions(r *http.Request, d *Context) (*duplicatesOptions, error) {
+ 	source := r.URL.Query().Get("source")
+ 	scope, err := utils.SanitizePath(r.URL.Query().Get("scope"))
+@@ -589,6 +733,7 @@ func prepDuplicatesOptions(r *http.Request, d *Context) (*duplicatesOptions, err
+ 	minSizeMbStr := r.URL.Query().Get("minSizeMb")
+ 	// First pass uses filename matching for speed, then checksums verify final groups
+ 	useChecksum := true
++	useSha256 := r.URL.Query().Get("useSha256") == "true"
+ 
+ 	// Default minimum size: 1MB
+ 	minSizeMb := int64(1)
+@@ -620,6 +765,7 @@ func prepDuplicatesOptions(r *http.Request, d *Context) (*duplicatesOptions, err
+ 		combinedPath: combinedPath.String(),
+ 		minSize:      minSize,
+ 		useChecksum:  useChecksum,
++		useSha256:    useSha256,
+ 		username:     d.User.Username,
+ 	}, nil
+ }
 diff --git a/backend/internal/web/httpRouter.go b/backend/internal/web/httpRouter.go
-index 9642356..e588923 100644
+index 9642356..2c535bd 100644
 --- a/backend/internal/web/httpRouter.go
 +++ b/backend/internal/web/httpRouter.go
-@@ -124,6 +124,7 @@ func configureHTTPRouter(router, api, publicRoutes, publicApi *http.ServeMux) {
+@@ -124,6 +124,8 @@ func configureHTTPRouter(router, api, publicRoutes, publicApi *http.ServeMux) {
  	api.HandleFunc("GET /settings/analytics/preview", withTimeout(time30s, withAdminHelper(settingsAnalyticsPreviewHandler)))
  	api.HandleFunc("GET /settings/source", withTimeout(time5s, withUserHelper(settingsSourceGetHandler)))
  	api.HandleFunc("PATCH /settings/source", withTimeout(time5s, withAdminHelper(settingsSourcePatchHandler)))
 +	api.HandleFunc("POST /settings/rescan", withAdmin(settingsRescanHandler))
++	api.HandleFunc("POST /settings/rescan/stop", withAdmin(settingsRescanStopHandler))
  	api.HandleFunc("GET /settings/sources", withUser(getSourceInfoHandler))
  	api.HandleFunc("GET /settings/user-defaults", withTimeout(time5s, withUserHelper(settingsUserDefaultsGetHandler)))
  	api.HandleFunc("PATCH /settings/user-defaults", withTimeout(time5s, withAdminHelper(settingsUserDefaultsPatchHandler)))
+@@ -151,6 +153,7 @@ func configureHTTPRouter(router, api, publicRoutes, publicApi *http.ServeMux) {
+ 	// ========================================
+ 	api.HandleFunc("GET /tools/search", withUser(withSearchToolAccess(searchHandler)))
+ 	api.HandleFunc("GET /tools/duplicate-finder", withUser(withToolAccess(users.ToolDuplicateFinder)(duplicatesHandler)))
++	api.HandleFunc("POST /tools/duplicate-finder/stop", withUser(withToolAccess(users.ToolDuplicateFinder)(duplicatesStopHandler)))
+ 	api.HandleFunc("GET /tools/file-watcher", withUser(withToolAccess(users.ToolFileWatcher)(fileWatchHandler)))
+ 	api.HandleFunc("GET /tools/file-watcher/sse", withUser(withToolAccess(users.ToolFileWatcher)(fileWatchSSEHandler)))
+ 	api.HandleFunc("GET /tools/activity", withUser(withToolAccess(users.ToolActivityViewer)(ListHandler)))
 diff --git a/backend/internal/web/rescan.go b/backend/internal/web/rescan.go
 new file mode 100644
-index 0000000..10bb7e9
+index 0000000..a666df6
 --- /dev/null
 +++ b/backend/internal/web/rescan.go
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,66 @@
 +package web
 +
 +import (
@@ -54,24 +293,195 @@ index 0000000..10bb7e9
 +	}
 +	return RenderJSON(w, r, map[string][]string{"started": started, "busy": busy})
 +}
++
++// settingsRescanStopHandler asks a running rescan to stop, for one source
++// (?source=name) or every source. Admin only, enforced by the route
++// middleware. The folder being scanned finishes; the rest are skipped.
++func settingsRescanStopHandler(w http.ResponseWriter, r *http.Request, d *Context) (int, error) {
++	names := []string{}
++	if src := r.URL.Query().Get("source"); src != "" {
++		names = append(names, src)
++	} else {
++		for _, s := range settings.Config.Server.Sources {
++			names = append(names, s.Name)
++		}
++	}
++	stopped := []string{}
++	notRunning := []string{}
++	for _, name := range names {
++		idx := indexing.GetIndex(name)
++		if idx == nil {
++			return http.StatusNotFound, fmt.Errorf("source not found: %s", name)
++		}
++		if idx.RequestStopRescan() {
++			stopped = append(stopped, name)
++		} else {
++			notRunning = append(notRunning, name)
++		}
++	}
++	return RenderJSON(w, r, map[string][]string{"stopped": stopped, "notRunning": notRunning})
++}
 diff --git a/backend/pkg/indexing/indexingFiles.go b/backend/pkg/indexing/indexingFiles.go
-index fe1e408..b278093 100644
+index fe1e408..b1d270d 100644
 --- a/backend/pkg/indexing/indexingFiles.go
 +++ b/backend/pkg/indexing/indexingFiles.go
-@@ -127,6 +127,7 @@ type Index struct {
+@@ -103,6 +103,19 @@ type Stats struct {
+ }
+ 
+ // reduced index is json exposed to the client
++// ScanProgress reports real progress for a serial scan pass: it is
++// weighted by each folder scanner's file count from the previous scan,
++// so the percentage reflects folders actually finished, not a guess.
++type ScanProgress struct {
++	Active         bool   `json:"active"`
++	CurrentPath    string `json:"currentPath"`
++	DoneFiles      uint64 `json:"doneFiles"`
++	TotalFiles     uint64 `json:"totalFiles"`
++	DoneScanners   int    `json:"doneScanners"`
++	TotalScanners  int    `json:"totalScanners"`
++	ElapsedSeconds int    `json:"elapsedSeconds"`
++}
++
+ type ReducedIndex struct {
+ 	Stats
+ 	IdxName          string         `json:"name"`
+@@ -111,6 +124,7 @@ type ReducedIndex struct {
+ 	IndexingDisabled bool           `json:"indexingDisabled,omitempty"`
+ 	Status           IndexStatus    `json:"status"`
+ 	Scanners         []*ScannerInfo `json:"scanners,omitempty"`
++	ScanProgress     *ScanProgress  `json:"scanProgress,omitempty"`
+ }
+ 
+ type Index struct {
+@@ -127,6 +141,11 @@ type Index struct {
  	schedulerStop     chan struct{}
  	schedulerStopOnce sync.Once
  	schedulerBatch    int // >0: serial pass in progress; suppresses PostScan inside executeScan
 +	rescanRunning     bool // true while a manual rescan pass is running
++	progressMu        sync.Mutex
++	progressStop      bool
++	progress          ScanProgress
++	progressStart     time.Time
  	// In-memory folder size tracking (not stored in SQLite)
  	folderSizes         map[string]uint64   // path -> size (in-memory only, calculated from children)
  	folderSizesUnsynced map[string]struct{} // Tracks which folder sizes have changed since last DB sync
+diff --git a/backend/pkg/indexing/indexingSchedulerLoop.go b/backend/pkg/indexing/indexingSchedulerLoop.go
+index 7ad066e..41f43dd 100644
+--- a/backend/pkg/indexing/indexingSchedulerLoop.go
++++ b/backend/pkg/indexing/indexingSchedulerLoop.go
+@@ -226,6 +226,36 @@ func (idx *Index) needsAdaptiveBootstrap() bool {
+ func (idx *Index) runSerialScanPass() {
+ 	idx.pruneGoneChildScanners()
+ 	paths := sortedScannerPaths(idx)
++	// Set up folder-weighted progress for this pass.
++	weights := make(map[string]uint64, len(paths))
++	var totalWeight uint64
++	for _, p := range paths {
++		idx.mu.RLock()
++		s, ok := idx.scanners[p]
++		idx.mu.RUnlock()
++		if !ok {
++			continue
++		}
++		var w uint64
++		s.withStatsRLock(func() { w = s.numFiles })
++		weights[p] = w
++		totalWeight += w
++	}
++	idx.progressMu.Lock()
++	idx.progressStop = false
++	idx.progress = ScanProgress{
++		Active:        true,
++		TotalFiles:    totalWeight,
++		TotalScanners: len(paths),
++	}
++	idx.progressStart = time.Now()
++	idx.progressMu.Unlock()
++	defer func() {
++		idx.progressMu.Lock()
++		idx.progress = ScanProgress{}
++		idx.progressStop = false
++		idx.progressMu.Unlock()
++	}()
+ 	idx.mu.Lock()
+ 	idx.schedulerBatch++
+ 	idx.mu.Unlock()
+@@ -239,6 +269,13 @@ func (idx *Index) runSerialScanPass() {
+ 	}()
+ 
+ 	for _, p := range paths {
++		idx.progressMu.Lock()
++		stopRequested := idx.progressStop
++		idx.progressMu.Unlock()
++		if stopRequested {
++			logger.Infof("[%s] serial scan pass stopped by request", idx.Name)
++			break
++		}
+ 		idx.mu.RLock()
+ 		s, ok := idx.scanners[p]
+ 		idx.mu.RUnlock()
+@@ -253,7 +290,15 @@ func (idx *Index) runSerialScanPass() {
+ 		s.withStatsLock(func() {
+ 			s.fullScanCounter = 0
+ 		})
++		idx.progressMu.Lock()
++		idx.progress.CurrentPath = p
++		idx.progressMu.Unlock()
+ 		s.executeScan()
++		idx.progressMu.Lock()
++		idx.progress.DoneFiles += weights[p]
++		idx.progress.DoneScanners++
++		idx.progress.CurrentPath = ""
++		idx.progressMu.Unlock()
+ 	}
+ }
+ 
+diff --git a/backend/pkg/indexing/mutate.go b/backend/pkg/indexing/mutate.go
+index 307531a..b547329 100644
+--- a/backend/pkg/indexing/mutate.go
++++ b/backend/pkg/indexing/mutate.go
+@@ -2,6 +2,7 @@ package indexing
+ 
+ import (
+ 	"fmt"
++	"time"
+ 	"path/filepath"
+ 	"strings"
+ 
+@@ -346,6 +347,7 @@ func GetIndexInfo(sourceName string, forceCacheRefresh bool) (ReducedIndex, erro
+ 	reducedIdx.LastScanned = lastIndexed
+ 	reducedIdx.LastIndexedUnix = lastIndexed.Unix()
+ 	reducedIdx.Status = idx.getStatusUnlocked()
++	reducedIdx.ScanProgress = idx.currentScanProgress()
+ 	reducedIdx.ReadOnly = idx.Config.ReadOnly
+ 	reducedIdx.Private = idx.Config.Private
+ 	reducedIdx.IndexingDisabled = idx.Config.ResolvedRules.IndexingDisabled
+@@ -353,6 +355,19 @@ func GetIndexInfo(sourceName string, forceCacheRefresh bool) (ReducedIndex, erro
+ 	return reducedIdx, nil
+ }
+ 
++// currentScanProgress returns a snapshot of the serial-pass progress,
++// or nil when no serial pass is running.
++func (idx *Index) currentScanProgress() *ScanProgress {
++	idx.progressMu.Lock()
++	defer idx.progressMu.Unlock()
++	if !idx.progress.Active {
++		return nil
++	}
++	p := idx.progress
++	p.ElapsedSeconds = int(time.Since(idx.progressStart).Seconds())
++	return &p
++}
++
+ // SetFolderSize sets the size for a directory in the in-memory map
+ func (idx *Index) SetFolderSize(path string, newSize uint64) {
+ 	idx.folderSizesMu.Lock()
 diff --git a/backend/pkg/indexing/rescan.go b/backend/pkg/indexing/rescan.go
 new file mode 100644
-index 0000000..689d778
+index 0000000..8711f21
 --- /dev/null
 +++ b/backend/pkg/indexing/rescan.go
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,40 @@
 +package indexing
 +
 +import "github.com/gtsteffaniak/go-logger/logger"
@@ -98,14 +508,36 @@ index 0000000..689d778
 +	}()
 +	return true
 +}
++
++// RequestStopRescan asks a running serial scan pass to stop. The folder
++// currently being scanned finishes; the remaining folders are skipped.
++// It returns false when no serial pass is running for this index.
++func (idx *Index) RequestStopRescan() bool {
++	idx.progressMu.Lock()
++	defer idx.progressMu.Unlock()
++	if !idx.progress.Active {
++		return false
++	}
++	idx.progressStop = true
++	logger.Infof("[%s] manual rescan stop requested", idx.Name)
++	return true
++}
 diff --git a/frontend/src/api/settings.js b/frontend/src/api/settings.js
-index c0e5164..5b2e351 100644
+index c0e5164..e34c92b 100644
 --- a/frontend/src/api/settings.js
 +++ b/frontend/src/api/settings.js
-@@ -148,3 +148,11 @@ export async function patchShareDefaults(partial) {
+@@ -148,3 +148,19 @@ export async function patchShareDefaults(partial) {
      headers: { "Content-Type": "application/json" },
    });
  }
++
++export async function stopRescan(source = "") {
++  const params = source ? { source } : {};
++  const res = await fetchURL(getApiPath("settings/rescan/stop", params), {
++    method: "POST",
++  });
++  return res;
++}
 +
 +export async function rescanIndex(source = "") {
 +  const params = source ? { source } : {};
@@ -114,6 +546,49 @@ index c0e5164..5b2e351 100644
 +  });
 +  return res.json();
 +}
+diff --git a/frontend/src/api/tools.js b/frontend/src/api/tools.js
+index e2f0ebe..85fff36 100644
+--- a/frontend/src/api/tools.js
++++ b/frontend/src/api/tools.js
+@@ -92,7 +92,7 @@ export async function search(base, sources, query, largest = false, extraParams
+ }
+ 
+ // GET /api/tools/duplicate-finder
+-export async function duplicateFinder(base, source, minSizeMb, useChecksum = false) {
++export async function duplicateFinder(base, source, minSizeMb, useChecksum = false, useSha256 = false) {
+   try {
+     if (!base.endsWith("/")) {
+       base += "/";
+@@ -107,6 +107,10 @@ export async function duplicateFinder(base, source, minSizeMb, useChecksum = fal
+       params.useChecksum = "true";
+     }
+ 
++    if (useSha256) {
++      params.useSha256 = "true";
++    }
++
+     const apiPath = getApiPath("tools/duplicate-finder", params);
+     const res = await fetchURL(apiPath);
+     const data = await res.json();
+@@ -122,6 +126,18 @@ export async function duplicateFinder(base, source, minSizeMb, useChecksum = fal
+   }
+ }
+ 
++// POST /api/tools/duplicate-finder/stop
++export async function stopDuplicateFinder() {
++  try {
++    const apiPath = getApiPath("tools/duplicate-finder/stop");
++    const res = await fetchURL(apiPath, { method: "POST" });
++    return await res.json();
++  } catch (err) {
++    notify.showError(err.message || "Error occurred while stopping the search");
++    throw err;
++  }
++}
++
+ // GET /api/tools/file-watcher
+ export async function fileWatcherLatencyCheck() {
+   try {
 diff --git a/frontend/src/components/ScanProgress.vue b/frontend/src/components/ScanProgress.vue
 new file mode 100644
 index 0000000..9e22e59
@@ -401,7 +876,7 @@ index 0ffcc14..22b2102 100644
  .listing-items.compact .listing-item .size {
    width: var(--listing-col-size);
 diff --git a/frontend/src/i18n/en.json b/frontend/src/i18n/en.json
-index dfe5b83..c20e49d 100644
+index dfe5b83..895d93b 100644
 --- a/frontend/src/i18n/en.json
 +++ b/frontend/src/i18n/en.json
 @@ -223,6 +223,7 @@
@@ -412,7 +887,7 @@ index dfe5b83..c20e49d 100644
      "sortBySize": "Sort by size",
      "sortByType": "Sort by type",
      "sortByDuration": "Sort by duration",
-@@ -654,6 +655,22 @@
+@@ -654,6 +655,27 @@
      "analyticsLoadFailed": "Failed to load analytics settings",
      "analyticsUpdateFailed": "Failed to update analytics settings",
      "analyticsPreviewFailed": "Failed to load analytics diagnostic info",
@@ -428,6 +903,11 @@ index dfe5b83..c20e49d 100644
 +    "scanRescanNow": "Rescan now",
 +    "scanRescanAll": "Rescan all sources",
 +    "scanReady": "Ready",
++    "scanScanning": "Scanning",
++    "scanFolders": "folders",
++    "scanStop": "Stop",
++    "rescanStopping": "Stopping, the current folder will finish",
++    "rescanNotRunning": "No rescan is running",
 +    "rescanIndexDescription": "Run a full scan of every source now, instead of waiting for the next scheduled scan.",
 +    "rescanStarted": "Rescan started",
 +    "rescanBusy": "A scan is already running",
@@ -435,6 +915,17 @@ index dfe5b83..c20e49d 100644
      "enterPassword": "Enter password",
      "enterPasswordAgain": "Enter the password again",
      "passwordRequirementsMatch": "Passwords match",
+@@ -1154,6 +1176,10 @@
+     "minSize": "Minimum Size (MB){suffix}",
+     "minSizeHint": "Only analyze files larger than this size (in megabytes)",
+     "findDuplicates": "Find Duplicates",
++    "useSha256": "Use SHA-256 hash",
++    "stop": "Stop",
++    "stopping": "Stopping, the current file will finish",
++    "useSha256Hint": "Only files with the same size are hashed, then grouped by their full SHA-256 hash",
+     "groupsFound": "Duplicate Groups Found{suffix}",
+     "totalWastedSpace": "Total Wasted Space{suffix}",
+     "wasted": "Wasted{suffix}",
 diff --git a/frontend/src/utils/constants.js b/frontend/src/utils/constants.js
 index ee757ef..ff0105f 100644
 --- a/frontend/src/utils/constants.js
@@ -497,10 +988,10 @@ index 95d177e..6f71802 100644
    },
 diff --git a/frontend/src/views/settings/Rescan.vue b/frontend/src/views/settings/Rescan.vue
 new file mode 100644
-index 0000000..a799500
+index 0000000..85c5828
 --- /dev/null
 +++ b/frontend/src/views/settings/Rescan.vue
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,208 @@
 +<template>
 +  <div class="rescan-page">
 +    <div class="rescan-head">
@@ -510,9 +1001,9 @@ index 0000000..a799500
 +    <div v-for="s in sourceList" :key="s.name" class="rescan-card">
 +      <div class="rescan-card-head">
 +        <span class="rescan-name">{{ s.name }}</span>
-+        <span class="rescan-pct" v-if="s.status === 'indexing'">{{ s.percent }}%</span>
++        <span class="rescan-pct" v-if="s.status === 'indexing' && s.hasProgress">{{ s.percent }}%</span>
 +      </div>
-+      <div class="rescan-track" v-if="s.status === 'indexing'">
++      <div class="rescan-track" v-if="s.status === 'indexing' && s.hasProgress">
 +        <div class="rescan-fill" :style="{ width: s.percent + '%' }"></div>
 +      </div>
 +      <div class="rescan-rows">
@@ -524,13 +1015,16 @@ index 0000000..a799500
 +      <button class="rescan-btn" :disabled="s.status === 'indexing'" @click="rescanOne(s.name)">
 +        {{ $t("settings.scanRescanNow") }}
 +      </button>
++      <button class="rescan-btn" v-if="s.status === 'indexing'" @click="stopOne(s.name)">
++        {{ $t("settings.scanStop") }}
++      </button>
 +    </div>
 +  </div>
 +</template>
 +
 +<script>
 +import { settingsApi } from "@/api";
-+import { rescanIndex } from "@/api/settings";
++import { rescanIndex, stopRescan } from "@/api/settings";
 +import { notify } from "@/notify";
 +
 +export default {
@@ -544,18 +1038,22 @@ index 0000000..a799500
 +        const counted = info.numFiles || 0;
 +        let percent = 0;
 +        let countedText = "";
++        let hasProgress = false;
 +        if (info.status === "indexing") {
-+          const baseline = this.baselines[name] || counted;
-+          const total = Math.max(baseline, counted);
-+          percent = total > 0 ? Math.min(99, Math.floor((counted / total) * 100)) : 0;
-+          const secs = this.startedAt[name]
-+            ? Math.floor((Date.now() - this.startedAt[name]) / 1000)
-+            : 0;
-+          countedText =
-+            counted.toLocaleString() + " " + this.$t("settings.scanFilesCounted") +
-+            ", " + secs + "s " + this.$t("settings.scanElapsed");
++          const prog = info.scanProgress;
++          if (prog && prog.active && prog.totalFiles > 0) {
++            hasProgress = true;
++            percent = Math.min(100, Math.floor((prog.doneFiles / prog.totalFiles) * 100));
++            countedText =
++              this.$t("settings.scanScanning") + " " + (prog.currentPath || "/") +
++              ", " + prog.doneScanners + " / " + prog.totalScanners + " " +
++              this.$t("settings.scanFolders") + ", " + prog.elapsedSeconds + "s " +
++              this.$t("settings.scanElapsed");
++          } else {
++            countedText = counted.toLocaleString() + " " + this.$t("settings.scanFilesCounted");
++          }
 +        }
-+        return { name, ...info, percent, countedText };
++        return { name, ...info, percent, countedText, hasProgress };
 +      });
 +    },
 +  },
@@ -596,6 +1094,19 @@ index 0000000..a799500
 +          notify.showSuccessToast(this.$t("settings.rescanStarted"));
 +        } else {
 +          notify.showErrorToast(this.$t("settings.rescanBusy"));
++        }
++      } catch (e) {
++        notify.showErrorToast(e?.message || this.$t("settings.rescanFailed"));
++      }
++      this.poll();
++    },
++    async stopOne(name) {
++      try {
++        const result = await stopRescan(name);
++        if (result.stopped && result.stopped.length > 0) {
++          notify.showSuccessToast(this.$t("settings.rescanStopping"));
++        } else {
++          notify.showErrorToast(this.$t("settings.rescanNotRunning"));
 +        }
 +      } catch (e) {
 +        notify.showErrorToast(e?.message || this.$t("settings.rescanFailed"));
@@ -838,3 +1349,114 @@ index 588822d..27b9de3 100644
  .advanced-search-actions-row {
    display: flex;
    align-items: center;
+diff --git a/frontend/src/views/tools/DuplicateFinder.vue b/frontend/src/views/tools/DuplicateFinder.vue
+index 5f6f801..bd411fa 100644
+--- a/frontend/src/views/tools/DuplicateFinder.vue
++++ b/frontend/src/views/tools/DuplicateFinder.vue
+@@ -13,6 +13,11 @@
+         <h3>{{ $t('duplicateFinder.minSize') }}</h3>
+         <input aria-label="Minimum size input" v-model.number="minSizeValue" type="number" min="0" placeholder="1" class="input" />
+         <p class="hint">{{ $t('duplicateFinder.minSizeHint') }}</p>
++        <label class="sha256-option">
++          <input type="checkbox" v-model="useSha256Value" aria-label="Use SHA-256 hash" />
++          {{ $t('duplicateFinder.useSha256') }}
++        </label>
++        <p class="hint">{{ $t('duplicateFinder.useSha256Hint') }}</p>
+         <button
+           type="button"
+           aria-label="Find duplicates button"
+@@ -23,6 +28,16 @@
+           <i v-if="loading" class="material-symbols spin">autorenew</i>
+           <span v-else>{{ $t('duplicateFinder.findDuplicates') }}</span>
+         </button>
++        <button
++          v-if="loading"
++          type="button"
++          aria-label="Stop duplicates button"
++          @click="stopSearch"
++          class="button stop-button"
++          :disabled="stopping"
++        >
++          <span>{{ stopping ? $t('duplicateFinder.stopping') : $t('duplicateFinder.stop') }}</span>
++        </button>
+       </div>
+     </div>
+ 
+@@ -133,6 +148,8 @@ export default {
+       searchPath: "/",
+       selectedSource: "",
+       minSizeValue: 10,
++      useSha256Value: false,
++      stopping: false,
+       loading: false,
+       error: null,
+       duplicateGroups: [],
+@@ -174,6 +191,9 @@ export default {
+     minSizeValue() {
+       if (!this.isInitializing) this.updateUrl();
+     },
++    useSha256Value() {
++      if (!this.isInitializing) this.updateUrl();
++    },
+   },
+   mounted() {
+     document.title = `${globalVars.name} - ${this.$t('tools.title')} - ${this.$t('tools.duplicateFinder.name')}`;
+@@ -184,6 +204,10 @@ export default {
+     this.searchPath = (typeof query.path === 'string' ? query.path : null) || "/";
+     this.selectedSource = (typeof query.source === 'string' ? query.source : null) || state.sources.current || Object.keys(state.sources.info || {})[0] || "";
+ 
++    if (query.sha256) {
++      this.useSha256Value = query.sha256 === 'true';
++    }
++
+     if (query.minSize) {
+       const parsed = parseInt(String(query.minSize), 10);
+       if (!Number.isNaN(parsed)) {
+@@ -241,6 +265,7 @@ export default {
+       }
+ 
+       this.loading = true;
++      this.stopping = false;
+       this.error = null;
+       this.lastRequestTime = now;
+ 
+@@ -251,7 +276,8 @@ export default {
+           this.searchPath,
+           this.selectedSource,
+           this.minSizeValue,
+-          false // Checksum disabled
++          false, // Checksum disabled
++          this.useSha256Value
+         );
+ 
+         // Handle new response format with incomplete metadata
+@@ -275,6 +301,18 @@ export default {
+         this.loading = false;
+       }
+     },
++    async stopSearch() {
++      if (!this.loading || this.stopping) {
++        return;
++      }
++      this.stopping = true;
++      try {
++        await toolsApi.stopDuplicateFinder();
++      } catch (err) {
++        this.error = err.message || "Failed to stop the search";
++        this.stopping = false;
++      }
++    },
+     updateUrl() {
+       if (!this.$route.path.startsWith('/tools/duplicateFinder')) return;
+       const query = {};
+@@ -291,6 +329,10 @@ export default {
+         query.minSize = String(this.minSizeValue);
+       }
+ 
++      if (this.useSha256Value) {
++        query.sha256 = 'true';
++      }
++
+       this.$router.replace({
+         path: this.$route.path,
+         query: Object.keys(query).length > 0 ? query : undefined,

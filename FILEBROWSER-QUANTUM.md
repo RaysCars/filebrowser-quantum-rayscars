@@ -3,6 +3,13 @@
 Patch repo: https://github.com/RaysCars/filebrowser-quantum-rayscars
 Base version: upstream FileBrowser Quantum v2.1.0-stable
 
+## v2.1.0-rescan.3, 2026-12-21
+
+- Real folder based rescan progress, the percent comes from the folder counts of the previous scan, with the current folder and elapsed time shown
+- Stop button on the Rescan page, the folder being scanned finishes and the rest are skipped
+- Duplicate Finder, new Use SHA-256 hash checkbox, files are grouped by size first, then only the size matched files get a full SHA-256 hash and are grouped by that hash, no filename or type matching
+- Stop button on the Duplicate Finder while a search runs, it returns the groups found so far
+
 ## v2.1.0-rescan.2, 2026-12-19
 
 - Reindex button in Advanced Search, beside the Search button, red and bold, admins only
