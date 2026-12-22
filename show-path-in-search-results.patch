@@ -1,8 +1,8 @@
 diff --git a/backend/internal/web/duplicates.go b/backend/internal/web/duplicates.go
-index cbb3a0c..a65fff7 100644
+index cbb3a0c..5574512 100644
 --- a/backend/internal/web/duplicates.go
 +++ b/backend/internal/web/duplicates.go
-@@ -2,6 +2,7 @@ package web
+@@ -2,13 +2,17 @@ package web
  
  import (
  	"crypto/md5"
@@ -10,15 +10,17 @@ index cbb3a0c..a65fff7 100644
  	"fmt"
  	"io"
  	"net/http"
-@@ -9,6 +10,7 @@ import (
+ 	"os"
  	"path/filepath"
++	"regexp"
++	"strconv"
  	"strings"
  	"sync"
 +	"sync/atomic"
  	"time"
  	"unicode"
  
-@@ -26,6 +28,9 @@ import (
+@@ -26,6 +30,9 @@ import (
  // This is separate from the index's scanMutex to avoid conflicts with indexing
  var duplicateSearchMutex sync.Mutex
  
@@ -28,15 +30,17 @@ index cbb3a0c..a65fff7 100644
  // Safety limits to prevent resource exhaustion and server attacks
  const (
  	maxGroups             = 500               // Limit total duplicate groups returned
-@@ -74,6 +79,7 @@ type duplicatesOptions struct {
+@@ -74,6 +81,9 @@ type duplicatesOptions struct {
  	combinedPath string
  	minSize      int64
  	useChecksum  bool
 +	useSha256    bool
++	hashCacheTtl time.Duration
++	hashCacheRaw string
  	username     string
  }
  
-@@ -90,6 +96,9 @@ type duplicateProcessingStats struct {
+@@ -90,6 +100,9 @@ type duplicateProcessingStats struct {
  
  // shouldStop checks if processing should stop due to resource limits
  func (s *duplicateProcessingStats) shouldStop() (bool, string) {
@@ -46,20 +50,31 @@ index cbb3a0c..a65fff7 100644
  	elapsed := time.Since(s.startTime)
  
  	if elapsed > maxProcessingTime {
-@@ -202,7 +211,7 @@ func duplicatesHandler(w http.ResponseWriter, r *http.Request, d *Context) (int,
+@@ -170,7 +183,7 @@ func duplicatesHandler(w http.ResponseWriter, r *http.Request, d *Context) (int,
+ 
+ 	// Safety check: Reject duplicate search during active indexing to prevent resource contention
+ 	// This protects against CPU/memory spikes and ensures indexing performance is not degraded
+-	if string(index.Status) == "indexing" {
++	if string(index.GetStatus()) == "indexing" {
+ 		return http.StatusServiceUnavailable, fmt.Errorf("duplicate search is not available while indexing is in progress - please try again when indexing completes")
+ 	}
+ 
+@@ -202,7 +215,7 @@ func duplicatesHandler(w http.ResponseWriter, r *http.Request, d *Context) (int,
  
  	// Generate cache key from all input parameters that affect results
  	// Checksums are always enabled, so cache key doesn't need to include that flag
 -	cacheKey := fmt.Sprintf("%s:%s:%s:%d", index.Path, opts.combinedPath, opts.username, opts.minSize)
-+	cacheKey := fmt.Sprintf("%s:%s:%s:%d:sha256=%v", index.Path, opts.combinedPath, opts.username, opts.minSize, opts.useSha256)
++	cacheKey := fmt.Sprintf("%s:%s:%s:%d:sha256=%v:hashCache=%s", index.Path, opts.combinedPath, opts.username, opts.minSize, opts.useSha256, opts.hashCacheRaw)
  
  	// Check cache first (before acquiring mutex)
  	if cachedResults, ok := duplicateResultsCache.Get(cacheKey); ok {
-@@ -232,13 +241,20 @@ func duplicatesHandler(w http.ResponseWriter, r *http.Request, d *Context) (int,
+@@ -232,13 +245,22 @@ func duplicatesHandler(w http.ResponseWriter, r *http.Request, d *Context) (int,
  		return RenderJSON(w, r, cachedResults)
  	}
  
 +	duplicateStopRequested.Store(false)
++	dupProgressBegin(opts.useSha256)
++	defer dupProgressEnd()
 +
  	// Find duplicates using index-native approach with resource limits
  	// This avoids creating SearchResult objects until we know the final limited set
@@ -77,17 +92,31 @@ index cbb3a0c..a65fff7 100644
  
  	// Log resource usage for monitoring
  	uniqueChecksumCount := len(stats.uniqueChecksums)
-@@ -579,6 +595,134 @@ func mergeGroupsByChecksum(groups []duplicateGroupWithChecksums) []duplicateGrou
+@@ -290,6 +312,8 @@ func findDuplicatesInIndex(index *indexing.Index, opts *duplicatesOptions, stats
+ 
+ 	// Process sizes in batches
+ 	for batchStart := 0; batchStart < len(sizes); batchStart += bulkSizeQueryLimit {
++		dupProgressSetDone(stats.filesScanned, len(groupsWithChecksums))
++
+ 		// Check resource limits before processing each batch
+ 		if shouldStop, reason := stats.shouldStop(); shouldStop {
+ 			stats.stopped = true
+@@ -579,6 +603,258 @@ func mergeGroupsByChecksum(groups []duplicateGroupWithChecksums) []duplicateGrou
  	return merged
  }
  
 +
-+// computeFullSha256 returns the full SHA-256 hash of a file, cached by path, size and modtime.
-+func computeFullSha256(sourcePath, filePath string, size int64, modTime time.Time) (string, error) {
++// computeFullSha256 returns the full SHA-256 hash of a file. The hash is
++// kept in memory for ttl, keyed by path, size and modtime, and is reused
++// while the file is unchanged and the time has not run out.
++func computeFullSha256(sourcePath, filePath string, size int64, modTime time.Time, ttl time.Duration) (string, error) {
 +	cacheKey := fmt.Sprintf("%s:%s:%d:%d:sha256", sourcePath, filePath, size, modTime.Unix())
-+	if cached, ok := checksumCache.Get(cacheKey); ok {
-+		return cached, nil
++	sha256HashCacheMu.Lock()
++	if entry, ok := sha256HashCache[cacheKey]; ok && time.Now().Before(entry.expires) {
++		sha256HashCacheMu.Unlock()
++		return entry.hash, nil
 +	}
++	sha256HashCacheMu.Unlock()
 +	file, err := os.Open(filePath)
 +	if err != nil {
 +		return "", err
@@ -98,7 +127,9 @@ index cbb3a0c..a65fff7 100644
 +		return "", err
 +	}
 +	checksum := fmt.Sprintf("%x", hash.Sum(nil))
-+	checksumCache.Set(cacheKey, checksum)
++	sha256HashCacheMu.Lock()
++	sha256HashCache[cacheKey] = sha256CacheEntry{hash: checksum, expires: time.Now().Add(ttl)}
++	sha256HashCacheMu.Unlock()
 +	return checksum, nil
 +}
 +
@@ -108,11 +139,16 @@ index cbb3a0c..a65fff7 100644
 +func findDuplicatesBySha256(index *indexing.Index, opts *duplicatesOptions, stats *duplicateProcessingStats) []duplicateGroup {
 +	indexDB := indexing.GetIndexDB()
 +	pathPrefix := opts.combinedPath
-+	sizes, _, err := indexDB.GetSizeGroupsForDuplicates(opts.source, opts.minSize, pathPrefix)
++	sizes, sizeCounts, err := indexDB.GetSizeGroupsForDuplicates(opts.source, opts.minSize, pathPrefix)
 +	if err != nil {
 +		logger.Errorf("[Duplicates] Failed to query size groups: %v", err)
 +		return []duplicateGroup{}
 +	}
++	totalFiles := 0
++	for _, c := range sizeCounts {
++		totalFiles += c
++	}
++	dupProgressSetTotal(totalFiles)
 +	duplicateGroups := []duplicateGroup{}
 +	for batchStart := 0; batchStart < len(sizes); batchStart += bulkSizeQueryLimit {
 +		if shouldStop, reason := stats.shouldStop(); shouldStop {
@@ -156,7 +192,9 @@ index cbb3a0c..a65fff7 100644
 +					continue
 +				}
 +				filePath := filepath.Join(index.Path, file.Path)
-+				sum, err := computeFullSha256(index.Path, filePath, size, file.ModTime)
++				dupProgressSetCurrent(file.Path)
++				sum, err := computeFullSha256(index.Path, filePath, size, file.ModTime, opts.hashCacheTtl)
++				dupProgressFileDone(file.Path, len(duplicateGroups))
 +				if err != nil {
 +					continue
 +				}
@@ -209,27 +247,147 @@ index cbb3a0c..a65fff7 100644
 +	return RenderJSON(w, r, map[string]bool{"stopped": true})
 +}
 +
++
++var hashCacheTtlPattern = regexp.MustCompile(`^([0-9]+)(m|h|d)$`)
++
++// parseHashCacheTtl parses a user hash cache life: a whole number plus one
++// unit, m for minutes, h for hours, d for days. Examples: 77m, 2h, 28h, 2d.
++func parseHashCacheTtl(raw string) (time.Duration, error) {
++	m := hashCacheTtlPattern.FindStringSubmatch(strings.ToLower(strings.TrimSpace(raw)))
++	if m == nil {
++		return 0, fmt.Errorf("invalid hashCache value %q, use a whole number plus m, h, or d, for example 77m, 2h, 28h, or 2d", raw)
++	}
++	n, err := strconv.ParseInt(m[1], 10, 64)
++	if err != nil || n <= 0 {
++		return 0, fmt.Errorf("invalid hashCache value %q, the number must be a positive whole number", raw)
++	}
++	var unit time.Duration
++	switch m[2] {
++	case "m":
++		unit = time.Minute
++	case "h":
++		unit = time.Hour
++	case "d":
++		unit = 24 * time.Hour
++	}
++	if n > int64(1<<62)/int64(unit) {
++		return 0, fmt.Errorf("invalid hashCache value %q, that time is too large", raw)
++	}
++	return time.Duration(n) * unit, nil
++}
++
++// sha256HashCache keeps full SHA-256 hashes in memory, each with its own
++// expiry, keyed by source path, file path, size and modtime.
++type sha256CacheEntry struct {
++	hash    string
++	expires time.Time
++}
++
++var sha256HashCache = map[string]sha256CacheEntry{}
++var sha256HashCacheMu sync.Mutex
++
++// duplicateProgressState is the live progress of a running duplicate search.
++type duplicateProgressState struct {
++	Active         bool   `json:"active"`
++	UseSha256      bool   `json:"useSha256"`
++	TotalFiles     int    `json:"totalFiles"`
++	DoneFiles      int    `json:"doneFiles"`
++	GroupsFound    int    `json:"groupsFound"`
++	CurrentPath    string `json:"currentPath"`
++	ElapsedSeconds int64  `json:"elapsedSeconds"`
++}
++
++var dupProgressMu sync.Mutex
++var dupProgress duplicateProgressState
++var dupProgressStart time.Time
++
++func dupProgressBegin(useSha256 bool) {
++	dupProgressMu.Lock()
++	defer dupProgressMu.Unlock()
++	dupProgress = duplicateProgressState{Active: true, UseSha256: useSha256}
++	dupProgressStart = time.Now()
++}
++
++func dupProgressEnd() {
++	dupProgressMu.Lock()
++	defer dupProgressMu.Unlock()
++	dupProgress.Active = false
++	dupProgress.ElapsedSeconds = int64(time.Since(dupProgressStart).Seconds())
++}
++
++func dupProgressSetTotal(total int) {
++	dupProgressMu.Lock()
++	defer dupProgressMu.Unlock()
++	dupProgress.TotalFiles = total
++}
++
++func dupProgressSetDone(done int, groups int) {
++	dupProgressMu.Lock()
++	defer dupProgressMu.Unlock()
++	dupProgress.DoneFiles = done
++	dupProgress.GroupsFound = groups
++}
++
++func dupProgressSetCurrent(path string) {
++	dupProgressMu.Lock()
++	defer dupProgressMu.Unlock()
++	dupProgress.CurrentPath = path
++}
++
++func dupProgressFileDone(path string, groups int) {
++	dupProgressMu.Lock()
++	defer dupProgressMu.Unlock()
++	dupProgress.DoneFiles++
++	dupProgress.GroupsFound = groups
++	dupProgress.CurrentPath = path
++}
++
++func dupProgressSnapshot() duplicateProgressState {
++	dupProgressMu.Lock()
++	defer dupProgressMu.Unlock()
++	snap := dupProgress
++	if snap.Active {
++		snap.ElapsedSeconds = int64(time.Since(dupProgressStart).Seconds())
++	}
++	return snap
++}
++
++// duplicatesProgressHandler returns the live progress of a duplicate search.
++func duplicatesProgressHandler(w http.ResponseWriter, r *http.Request, d *Context) (int, error) {
++	return RenderJSON(w, r, dupProgressSnapshot())
++}
++
  func prepDuplicatesOptions(r *http.Request, d *Context) (*duplicatesOptions, error) {
  	source := r.URL.Query().Get("source")
  	scope, err := utils.SanitizePath(r.URL.Query().Get("scope"))
-@@ -589,6 +733,7 @@ func prepDuplicatesOptions(r *http.Request, d *Context) (*duplicatesOptions, err
+@@ -589,6 +865,15 @@ func prepDuplicatesOptions(r *http.Request, d *Context) (*duplicatesOptions, err
  	minSizeMbStr := r.URL.Query().Get("minSizeMb")
  	// First pass uses filename matching for speed, then checksums verify final groups
  	useChecksum := true
 +	useSha256 := r.URL.Query().Get("useSha256") == "true"
++	hashCacheRaw := strings.TrimSpace(r.URL.Query().Get("hashCache"))
++	if hashCacheRaw == "" {
++		hashCacheRaw = "1h"
++	}
++	hashCacheTtl, err := parseHashCacheTtl(hashCacheRaw)
++	if err != nil {
++		return nil, err
++	}
  
  	// Default minimum size: 1MB
  	minSizeMb := int64(1)
-@@ -620,6 +765,7 @@ func prepDuplicatesOptions(r *http.Request, d *Context) (*duplicatesOptions, err
+@@ -620,6 +905,9 @@ func prepDuplicatesOptions(r *http.Request, d *Context) (*duplicatesOptions, err
  		combinedPath: combinedPath.String(),
  		minSize:      minSize,
  		useChecksum:  useChecksum,
 +		useSha256:    useSha256,
++		hashCacheTtl: hashCacheTtl,
++		hashCacheRaw: hashCacheRaw,
  		username:     d.User.Username,
  	}, nil
  }
 diff --git a/backend/internal/web/httpRouter.go b/backend/internal/web/httpRouter.go
-index 9642356..2c535bd 100644
+index 9642356..314164c 100644
 --- a/backend/internal/web/httpRouter.go
 +++ b/backend/internal/web/httpRouter.go
 @@ -124,6 +124,8 @@ func configureHTTPRouter(router, api, publicRoutes, publicApi *http.ServeMux) {
@@ -241,11 +399,12 @@ index 9642356..2c535bd 100644
  	api.HandleFunc("GET /settings/sources", withUser(getSourceInfoHandler))
  	api.HandleFunc("GET /settings/user-defaults", withTimeout(time5s, withUserHelper(settingsUserDefaultsGetHandler)))
  	api.HandleFunc("PATCH /settings/user-defaults", withTimeout(time5s, withAdminHelper(settingsUserDefaultsPatchHandler)))
-@@ -151,6 +153,7 @@ func configureHTTPRouter(router, api, publicRoutes, publicApi *http.ServeMux) {
+@@ -151,6 +153,8 @@ func configureHTTPRouter(router, api, publicRoutes, publicApi *http.ServeMux) {
  	// ========================================
  	api.HandleFunc("GET /tools/search", withUser(withSearchToolAccess(searchHandler)))
  	api.HandleFunc("GET /tools/duplicate-finder", withUser(withToolAccess(users.ToolDuplicateFinder)(duplicatesHandler)))
 +	api.HandleFunc("POST /tools/duplicate-finder/stop", withUser(withToolAccess(users.ToolDuplicateFinder)(duplicatesStopHandler)))
++	api.HandleFunc("GET /tools/duplicate-finder/status", withUser(withToolAccess(users.ToolDuplicateFinder)(duplicatesProgressHandler)))
  	api.HandleFunc("GET /tools/file-watcher", withUser(withToolAccess(users.ToolFileWatcher)(fileWatchHandler)))
  	api.HandleFunc("GET /tools/file-watcher/sse", withUser(withToolAccess(users.ToolFileWatcher)(fileWatchSSEHandler)))
  	api.HandleFunc("GET /tools/activity", withUser(withToolAccess(users.ToolActivityViewer)(ListHandler)))
@@ -547,7 +706,7 @@ index c0e5164..e34c92b 100644
 +  return res.json();
 +}
 diff --git a/frontend/src/api/tools.js b/frontend/src/api/tools.js
-index e2f0ebe..85fff36 100644
+index e2f0ebe..f660b03 100644
 --- a/frontend/src/api/tools.js
 +++ b/frontend/src/api/tools.js
 @@ -92,7 +92,7 @@ export async function search(base, sources, query, largest = false, extraParams
@@ -555,11 +714,11 @@ index e2f0ebe..85fff36 100644
  
  // GET /api/tools/duplicate-finder
 -export async function duplicateFinder(base, source, minSizeMb, useChecksum = false) {
-+export async function duplicateFinder(base, source, minSizeMb, useChecksum = false, useSha256 = false) {
++export async function duplicateFinder(base, source, minSizeMb, useChecksum = false, useSha256 = false, hashCache = "") {
    try {
      if (!base.endsWith("/")) {
        base += "/";
-@@ -107,6 +107,10 @@ export async function duplicateFinder(base, source, minSizeMb, useChecksum = fal
+@@ -107,6 +107,14 @@ export async function duplicateFinder(base, source, minSizeMb, useChecksum = fal
        params.useChecksum = "true";
      }
  
@@ -567,13 +726,28 @@ index e2f0ebe..85fff36 100644
 +      params.useSha256 = "true";
 +    }
 +
++    if (useSha256 && hashCache) {
++      params.hashCache = hashCache;
++    }
++
      const apiPath = getApiPath("tools/duplicate-finder", params);
      const res = await fetchURL(apiPath);
      const data = await res.json();
-@@ -122,6 +126,18 @@ export async function duplicateFinder(base, source, minSizeMb, useChecksum = fal
+@@ -122,6 +130,29 @@ export async function duplicateFinder(base, source, minSizeMb, useChecksum = fal
    }
  }
  
++// GET /api/tools/duplicate-finder/status
++export async function duplicateFinderStatus() {
++  try {
++    const apiPath = getApiPath("tools/duplicate-finder/status");
++    const res = await fetchURL(apiPath);
++    return await res.json();
++  } catch (err) {
++    return null;
++  }
++}
++
 +// POST /api/tools/duplicate-finder/stop
 +export async function stopDuplicateFinder() {
 +  try {
@@ -876,7 +1050,7 @@ index 0ffcc14..22b2102 100644
  .listing-items.compact .listing-item .size {
    width: var(--listing-col-size);
 diff --git a/frontend/src/i18n/en.json b/frontend/src/i18n/en.json
-index dfe5b83..895d93b 100644
+index dfe5b83..68d2af1 100644
 --- a/frontend/src/i18n/en.json
 +++ b/frontend/src/i18n/en.json
 @@ -223,6 +223,7 @@
@@ -915,12 +1089,18 @@ index dfe5b83..895d93b 100644
      "enterPassword": "Enter password",
      "enterPasswordAgain": "Enter the password again",
      "passwordRequirementsMatch": "Passwords match",
-@@ -1154,6 +1176,10 @@
+@@ -1154,6 +1176,16 @@
      "minSize": "Minimum Size (MB){suffix}",
      "minSizeHint": "Only analyze files larger than this size (in megabytes)",
      "findDuplicates": "Find Duplicates",
 +    "useSha256": "Use SHA-256 hash",
 +    "stop": "Stop",
++    "keepHashesFor": "Keep hashes for",
++    "minSizeUnit": "MB minimum",
++    "compactHint": "Same size files are hashed and grouped by SHA-256. Keep time like 77m, 2h, 28h, 2d.",
++    "keepHashesForHint": "How long a SHA-256 hash is kept and reused, examples 77m, 2h, 28h, 2d. m is minutes, h is hours, d is days",
++    "progressHashed": "Hashed {done} of {total} files, {seconds}s elapsed",
++    "progressScanning": "Scanning, {done} files so far, {seconds}s elapsed",
 +    "stopping": "Stopping, the current file will finish",
 +    "useSha256Hint": "Only files with the same size are hashed, then grouped by their full SHA-256 hash",
      "groupsFound": "Duplicate Groups Found{suffix}",
@@ -1350,22 +1530,35 @@ index 588822d..27b9de3 100644
    display: flex;
    align-items: center;
 diff --git a/frontend/src/views/tools/DuplicateFinder.vue b/frontend/src/views/tools/DuplicateFinder.vue
-index 5f6f801..bd411fa 100644
+index 5f6f801..0f18532 100644
 --- a/frontend/src/views/tools/DuplicateFinder.vue
 +++ b/frontend/src/views/tools/DuplicateFinder.vue
-@@ -13,6 +13,11 @@
-         <h3>{{ $t('duplicateFinder.minSize') }}</h3>
-         <input aria-label="Minimum size input" v-model.number="minSizeValue" type="number" min="0" placeholder="1" class="input" />
-         <p class="hint">{{ $t('duplicateFinder.minSizeHint') }}</p>
+@@ -10,9 +10,21 @@
+           :show-folders="true"
+           :placeholder="$t('sidebar.chooseSource')"
+         />
+-        <h3>{{ $t('duplicateFinder.minSize') }}</h3>
+-        <input aria-label="Minimum size input" v-model.number="minSizeValue" type="number" min="0" placeholder="1" class="input" />
+-        <p class="hint">{{ $t('duplicateFinder.minSizeHint') }}</p>
 +        <label class="sha256-option">
 +          <input type="checkbox" v-model="useSha256Value" aria-label="Use SHA-256 hash" />
 +          {{ $t('duplicateFinder.useSha256') }}
 +        </label>
-+        <p class="hint">{{ $t('duplicateFinder.useSha256Hint') }}</p>
++        <div class="dup-fields-row">
++          <div class="dup-field">
++            <input aria-label="Minimum size input" v-model.number="minSizeValue" type="number" min="0" placeholder="1" class="dup-field-input" />
++            <span class="dup-field-label">{{ $t('duplicateFinder.minSizeUnit') }}</span>
++          </div>
++          <div class="dup-field" v-if="useSha256Value">
++            <input aria-label="Hash cache time input" v-model="hashCacheValue" type="text" placeholder="1h" class="dup-field-input" />
++            <span class="dup-field-label">{{ $t('duplicateFinder.keepHashesFor') }}</span>
++          </div>
++        </div>
++        <p class="hint">{{ $t('duplicateFinder.compactHint') }}</p>
          <button
            type="button"
            aria-label="Find duplicates button"
-@@ -23,6 +28,16 @@
+@@ -23,6 +35,22 @@
            <i v-if="loading" class="material-symbols spin">autorenew</i>
            <span v-else>{{ $t('duplicateFinder.findDuplicates') }}</span>
          </button>
@@ -1379,29 +1572,59 @@ index 5f6f801..bd411fa 100644
 +        >
 +          <span>{{ stopping ? $t('duplicateFinder.stopping') : $t('duplicateFinder.stop') }}</span>
 +        </button>
++        <div v-if="loading && progress" class="dup-progress">
++          <div v-if="progress.totalFiles > 0" class="dup-progress-bar">
++            <div class="dup-progress-fill" :style="{ width: progressPercent + '%' }"></div>
++          </div>
++          <p class="hint">{{ progressText }}</p>
++        </div>
        </div>
      </div>
  
-@@ -133,6 +148,8 @@ export default {
+@@ -133,6 +161,11 @@ export default {
        searchPath: "/",
        selectedSource: "",
        minSizeValue: 10,
 +      useSha256Value: false,
 +      stopping: false,
++      hashCacheValue: "1h",
++      progress: null,
++      progressTimer: null,
        loading: false,
        error: null,
        duplicateGroups: [],
-@@ -174,6 +191,9 @@ export default {
+@@ -158,6 +191,17 @@ export default {
+         return sum + (group.size * (group.count - 1));
+       }, 0);
+     },
++    progressPercent() {
++      if (!this.progress || !this.progress.totalFiles) return 0;
++      return Math.min(100, Math.floor((this.progress.doneFiles / this.progress.totalFiles) * 100));
++    },
++    progressText() {
++      if (!this.progress) return "";
++      if (this.progress.totalFiles > 0) {
++        return this.$t('duplicateFinder.progressHashed', { done: this.progress.doneFiles, total: this.progress.totalFiles, seconds: this.progress.elapsedSeconds });
++      }
++      return this.$t('duplicateFinder.progressScanning', { done: this.progress.doneFiles, seconds: this.progress.elapsedSeconds });
++    },
+     totalItems() {
+       return this.duplicateGroups.reduce((sum, group) => {
+         return sum + (group.files ? group.files.length : group.count);
+@@ -174,6 +218,12 @@ export default {
      minSizeValue() {
        if (!this.isInitializing) this.updateUrl();
      },
 +    useSha256Value() {
 +      if (!this.isInitializing) this.updateUrl();
 +    },
++    hashCacheValue() {
++      if (!this.isInitializing) this.updateUrl();
++    },
    },
    mounted() {
      document.title = `${globalVars.name} - ${this.$t('tools.title')} - ${this.$t('tools.duplicateFinder.name')}`;
-@@ -184,6 +204,10 @@ export default {
+@@ -184,6 +234,14 @@ export default {
      this.searchPath = (typeof query.path === 'string' ? query.path : null) || "/";
      this.selectedSource = (typeof query.source === 'string' ? query.source : null) || state.sources.current || Object.keys(state.sources.info || {})[0] || "";
  
@@ -1409,31 +1632,64 @@ index 5f6f801..bd411fa 100644
 +      this.useSha256Value = query.sha256 === 'true';
 +    }
 +
++    if (query.hashCache) {
++      this.hashCacheValue = String(query.hashCache);
++    }
++
      if (query.minSize) {
        const parsed = parseInt(String(query.minSize), 10);
        if (!Number.isNaN(parsed)) {
-@@ -241,6 +265,7 @@ export default {
+@@ -199,6 +257,7 @@ export default {
+     eventBus.on('duplicateFinderClearRequested', this.clearSelection);
+   },
+   beforeUnmount() {
++    this.stopProgressPolling();
+     // Clear local selection when leaving
+     this.selectedIndices.clear();
+ 
+@@ -241,6 +300,9 @@ export default {
        }
  
        this.loading = true;
 +      this.stopping = false;
++      this.progress = null;
++      this.startProgressPolling();
        this.error = null;
        this.lastRequestTime = now;
  
-@@ -251,7 +276,8 @@ export default {
+@@ -251,7 +313,9 @@ export default {
            this.searchPath,
            this.selectedSource,
            this.minSizeValue,
 -          false // Checksum disabled
 +          false, // Checksum disabled
-+          this.useSha256Value
++          this.useSha256Value,
++          this.hashCacheValue
          );
  
          // Handle new response format with incomplete metadata
-@@ -275,6 +301,18 @@ export default {
+@@ -273,6 +337,34 @@ export default {
+         this.failedFiles.clear();
+       } finally {
          this.loading = false;
-       }
-     },
++        this.stopProgressPolling();
++      }
++    },
++    startProgressPolling() {
++      this.stopProgressPolling();
++      this.progressTimer = setInterval(async () => {
++        const status = await toolsApi.duplicateFinderStatus();
++        if (status) {
++          this.progress = status;
++        }
++      }, 2000);
++    },
++    stopProgressPolling() {
++      if (this.progressTimer) {
++        clearInterval(this.progressTimer);
++        this.progressTimer = null;
++      }
++    },
 +    async stopSearch() {
 +      if (!this.loading || this.stopping) {
 +        return;
@@ -1444,12 +1700,10 @@ index 5f6f801..bd411fa 100644
 +      } catch (err) {
 +        this.error = err.message || "Failed to stop the search";
 +        this.stopping = false;
-+      }
-+    },
+       }
+     },
      updateUrl() {
-       if (!this.$route.path.startsWith('/tools/duplicateFinder')) return;
-       const query = {};
-@@ -291,6 +329,10 @@ export default {
+@@ -291,6 +383,14 @@ export default {
          query.minSize = String(this.minSizeValue);
        }
  
@@ -1457,6 +1711,63 @@ index 5f6f801..bd411fa 100644
 +        query.sha256 = 'true';
 +      }
 +
++      if (this.useSha256Value && this.hashCacheValue && this.hashCacheValue !== '1h') {
++        query.hashCache = this.hashCacheValue;
++      }
++
        this.$router.replace({
          path: this.$route.path,
          query: Object.keys(query).length > 0 ? query : undefined,
+@@ -504,6 +604,52 @@ export default {
+ </script>
+ 
+ <style scoped>
++.dup-fields-row {
++  display: flex;
++  gap: 10px;
++  margin-top: 0.5em;
++}
++.dup-field {
++  flex: 1;
++  display: flex;
++  align-items: center;
++  box-sizing: border-box;
++  border-radius: var(--borderRadius);
++  border: var(--borderWidth) solid var(--surfaceSecondary);
++  padding: 0 1em;
++  min-height: 2.5em;
++  min-width: 0;
++}
++.dup-field-input {
++  flex: 1;
++  min-width: 0;
++  border: 0;
++  outline: 0;
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  padding: 0.5em 0;
++}
++.dup-field-label {
++  opacity: 0.65;
++  font-size: 0.85em;
++  white-space: nowrap;
++  margin-left: 0.5em;
++}
++.dup-progress {
++  margin-top: 1em;
++}
++.dup-progress-bar {
++  height: 8px;
++  background: var(--surface-secondary, #ddd);
++  border-radius: 4px;
++  overflow: hidden;
++}
++.dup-progress-fill {
++  height: 100%;
++  background: #e5484d;
++  transition: width 0.5s ease;
++}
+ .duplicate-finder {
+   max-width: 1200px;
+   margin-left: auto;
